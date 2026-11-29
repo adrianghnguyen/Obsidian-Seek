@@ -4,6 +4,7 @@ import {
     classifyCatchUpPresentation,
     honestIndexingRemaining,
     isCatchUpHeldByEnergySaver,
+    isCompleteOrMinorCoverageGap,
     isSmallCatchUpPass,
     shouldPreferPassCountsOverCoverage,
 } from './catch-up-presentation';
@@ -17,6 +18,19 @@ describe('isSmallCatchUpPass', () => {
     });
 });
 
+describe('isCompleteOrMinorCoverageGap', () => {
+    it('treats complete coverage and sub-2% gaps as quiet, keeping >=2% gaps visible', () => {
+        expect(isCompleteOrMinorCoverageGap(4003, 4005)).toBe(true);
+        expect(isCompleteOrMinorCoverageGap(3854, 3854)).toBe(true);
+        expect(isCompleteOrMinorCoverageGap(3024, 3854)).toBe(false);
+        // 80 / 4005 = 1.9975% (< 2%); 81 / 4005 = 2.022% (>= 2%)
+        expect(isCompleteOrMinorCoverageGap(3925, 4005)).toBe(true);
+        expect(isCompleteOrMinorCoverageGap(3924, 4005)).toBe(false);
+        expect(isCompleteOrMinorCoverageGap(0, 0)).toBe(false);
+        expect(isCompleteOrMinorCoverageGap(0, -5)).toBe(false);
+    });
+});
+
 describe('classifyCatchUpPresentation', () => {
     it('classifies 1-file catch-up on a populated vault as quiet', () => {
         const presentation = classifyCatchUpPresentation({
@@ -26,6 +40,35 @@ describe('classifyCatchUpPresentation', () => {
             job: { done: 0, total: 1, kind: 'catchup' },
         });
         expect(presentation).toBe('quiet');
+    });
+
+    it('classifies pre-job catchUpPending with a sub-2% pendingCount as quiet', () => {
+        expect(classifyCatchUpPresentation({
+            goodEnough: true,
+            inventoryFiles: 4003,
+            indexingActive: false,
+            job: null,
+            catchUpPending: true,
+            pendingCount: 2,
+        })).toBe('quiet');
+
+        expect(classifyCatchUpPresentation({
+            goodEnough: true,
+            inventoryFiles: 4003,
+            indexingActive: false,
+            job: null,
+            catchUpPending: true,
+            pendingCount: 100,
+        })).toBeNull();
+
+        expect(classifyCatchUpPresentation({
+            goodEnough: true,
+            inventoryFiles: 4003,
+            indexingActive: false,
+            job: null,
+            catchUpPending: true,
+            pendingCount: 0,
+        })).toBeNull();
     });
 });
 

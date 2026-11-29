@@ -13,6 +13,8 @@ export type SearchModalAction =
     | 'open-split'
     | 'insert-link'
     | 'insert-link-alias'
+    | 'add-query-alias'
+    | 'add-query-alias-insert-link'
     | 'expand-snippet'
     | 'toggle-preview-column'
     | 'cycle-telescope-layout'
@@ -117,6 +119,23 @@ export const SEARCH_MODAL_COMMANDS: readonly SearchModalCommandSpec[] = [
         ],
         desktopOnly: true,
         shedClass: 'seek-foot-grp-alt',
+    },
+    {
+        id: 'search-add-query-alias',
+        name: 'Search: Add query as alias',
+        action: 'add-query-alias',
+        hotkeys: [],
+        footerLabel: 'add alias',
+        shedClass: 'seek-foot-grp-addalias',
+    },
+    {
+        id: 'search-add-query-alias-insert-link',
+        name: 'Search: Add query as alias and insert link',
+        action: 'add-query-alias-insert-link',
+        hotkeys: [],
+        desktopOnly: true,
+        footerLabel: 'add alias & link',
+        shedClass: 'seek-foot-grp-addalias-link',
     },
     {
         id: 'search-expand-snippet',
@@ -396,7 +415,7 @@ export function searchModalFooterHints(
         hints.push({ keys: navigateKeys, label: 'navigate results' });
     }
     const coreActions = [
-        'open', 'open-tab', 'open-split', 'fill-autosuggest', 'expand-snippet', 'toggle-preview-column',
+        'open', 'open-tab', 'open-split', 'fill-autosuggest', 'expand-snippet', 'toggle-preview-column', 'add-query-alias',
     ] as const;
     for (const action of coreActions) {
         const h = hintForAction(app, pluginId, action);
@@ -407,7 +426,7 @@ export function searchModalFooterHints(
         if (h) hints.push(h);
     }
     if (!Platform.isMobile) {
-        for (const action of ['insert-link', 'insert-link-alias'] as const) {
+        for (const action of ['insert-link', 'insert-link-alias', 'add-query-alias-insert-link'] as const) {
             const h = hintForAction(app, pluginId, action);
             if (h) hints.push(h);
         }

@@ -118,6 +118,7 @@ export const CI_TEST_AREAS = {
         'src/search/text-search-mode.test.ts',
         'src/search/tokenize.test.ts',
         'src/search/vault-lex.test.ts',
+        'src/ui/frontmatter-alias.test.ts',
         'src/ui/query-field.test.ts',
         'src/ui/search-modal-hotkeys.test.ts',
         'src/ui/search-modal-size.test.ts',

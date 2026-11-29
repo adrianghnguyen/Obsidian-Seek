@@ -276,13 +276,20 @@ export class IndexStatusReporter {
     static compute(input: IndexStatusReporterInput): IndexStatusReport {
         const ui = resolveIndexUiStatus(input);
         const jobActive = input.indexing || (input.job != null && input.job.total > 0);
+        const notes = Math.max(0, Math.floor(input.indexableNotes ?? 0) || 0);
+        const dirty = Math.max(0, Math.floor(input.dirtyQueueSize ?? 0) || 0);
+        const coverageGap = notes > 0 && input.inventoryFiles != null
+            ? Math.max(0, notes - Math.max(0, Math.floor(input.inventoryFiles)))
+            : 0;
+        const pendingCount = dirty > 0 ? dirty : coverageGap;
         const quietCatchUp = classifyCatchUpPresentation({
             goodEnough: input.goodEnough,
             inventoryFiles: input.inventoryFiles,
             job: input.job,
             indexingActive: jobActive,
+            catchUpPending: !!input.catchUpPending,
+            pendingCount,
         }) === 'quiet';
-        const notes = Math.max(0, Math.floor(input.indexableNotes ?? 0) || 0);
         const verifyOnly = isVerifyOnlyWalk({
             needed: input.hydrateProgress?.needed,
             inventoryFiles: input.inventoryFiles ?? null,
@@ -322,7 +329,6 @@ export class IndexStatusReporter {
         if (progress.phase === 'recovering' && (mode === 'restoring' || mode === 'starting')) mode = 'recovering';
         const inventoryComplete = notes > 0 && (input.inventoryFiles ?? 0) >= notes;
         const jobCounts = input.job != null && input.job.total > 0;
-        const dirty = Math.max(0, Math.floor(input.dirtyQueueSize ?? 0) || 0);
         if (
             inventoryComplete
             && !jobCounts

@@ -25,12 +25,25 @@ export function isSmallCatchUpPass(passTotal: number, inventoryFiles: number): b
     return pass / inventory < MINOR_CATCHUP_FRACTION;
 }
 
+/** True when idle coverage is complete or missing less than 2% of total notes. */
+export function isCompleteOrMinorCoverageGap(done: number, total: number): boolean {
+    const t = Math.floor(total);
+    if (!Number.isFinite(t) || t <= 0) return false;
+    const d = Math.floor(done);
+    const missing = Math.max(0, t - Math.max(0, Number.isFinite(d) ? d : 0));
+    return missing === 0 || isSmallCatchUpPass(missing, t);
+}
+
 export interface CatchUpPresentationInput {
     goodEnough?: boolean;
     inventoryFiles: number | null;
     job?: { done: number; total: number; kind?: CatchUpJobKind } | null;
     /** Catch-up / flush / reindex embed activity, or an active coordinator job. */
     indexingActive: boolean;
+    /** Pending catch-up before a coordinator job starts. */
+    catchUpPending?: boolean;
+    /** Known pending/missing note count when no coordinator job exists yet. */
+    pendingCount?: number | null;
 }
 
 export type CatchUpPresentation = 'quiet' | 'moderate';
@@ -40,15 +53,21 @@ export type CatchUpPresentation = 'quiet' | 'moderate';
  * non-catch-up jobs return null (callers fall through to indexing chrome).
  */
 export function classifyCatchUpPresentation(input: CatchUpPresentationInput): CatchUpPresentation | null {
-    if (!input.indexingActive) return null;
     const job = input.job;
-    if (!job || job.total <= 0) return null;
-    if (!input.goodEnough) return null;
     const inventory = input.inventoryFiles ?? 0;
-    if (inventory <= 0) return null;
-    if (job.kind === 'full') return null;
-    if (job.kind != null && !isCatchUpEmbedKind(job.kind)) return null;
-    return isSmallCatchUpPass(job.total, inventory) ? 'quiet' : 'moderate';
+    if (input.indexingActive && job && job.total > 0) {
+        if (!input.goodEnough) return null;
+        if (inventory <= 0) return null;
+        if (job.kind === 'full') return null;
+        if (job.kind != null && !isCatchUpEmbedKind(job.kind)) return null;
+        return isSmallCatchUpPass(job.total, inventory) ? 'quiet' : 'moderate';
+    }
+    if (input.catchUpPending && (!job || job.total <= 0)) {
+        if (!input.goodEnough || inventory <= 0) return null;
+        const pending = Math.floor(input.pendingCount ?? 0);
+        if (pending > 0 && isSmallCatchUpPass(pending, inventory)) return 'quiet';
+    }
+    return null;
 }
 
 /**

@@ -20,6 +20,7 @@ import {
 } from './index-eta';
 import { formatStableFileFraction } from './index-progress-format';
 import { buildIndexProgressSnapshot, type IndexProgressSnapshot } from './index-progress-snapshot';
+import { isCompleteOrMinorCoverageGap } from './catch-up-presentation';
 
 export type { IndexJobSpeedView };
 export { indexChunksPerSec, indexFilesPerSec, indexTokensPerSec };
@@ -466,8 +467,8 @@ export class IndexStatusBar {
             return;
         }
         if (snap.filesTotal > 0) {
-            // Fully indexed Ready is the green dot + "Seek" — not 3,854/3,854.
-            if (snap.health === 'ok' && snap.filesDone >= snap.filesTotal) {
+            // Fully indexed Ready or a sub-2% idle gap paints bare green dot + "Seek" — not 3,854/3,854 or 4,003/4,005.
+            if (snap.health === 'ok' && isCompleteOrMinorCoverageGap(snap.filesDone, snap.filesTotal)) {
                 this.paintBare(snap);
                 return;
             }

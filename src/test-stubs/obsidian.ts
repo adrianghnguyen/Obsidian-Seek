@@ -157,6 +157,12 @@ export class Modal extends Component {
     open(): void {}
     close(): void {}
 }
+export class Menu {
+    addItem(_cb: (item: { setTitle: (t: string) => unknown; setIcon: (i: string) => unknown; onClick: (fn: () => void) => unknown }) => void): this {
+        return this;
+    }
+    showAtMouseEvent(_evt: MouseEvent): void {}
+}
 export class MarkdownView extends Component {}
 export const MarkdownRenderer = {
     render: async (): Promise<void> => {},

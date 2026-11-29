@@ -4,6 +4,26 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.2-beta.7
+
+Add search-modal query-to-alias and alias+link actions, and bump desktop search debounce to 300 ms.
+
+### Added
+
+- **Add query as alias from the search modal.** Added `Search: Add query as alias` and `Search: Add query as alias and insert link` (unbound by default, remappable in Settings → Hotkeys). Selected result rows now show inline dashed `+ "<query>"` and `+ & link` pills beside existing `aka` aliases, and all result rows expose both actions via right-click context menu. Queries strip inline Seek operators (`path:`, `tag:`, `#tag`, `[key:value]`, dates, `-negation`), preserve casing as written, and deduplicate case-insensitively via `app.fileManager.processFrontMatter`.
+
+### Changed
+
+- **Desktop search debounce.** Increased the desktop keystroke search debounce (`DEBOUNCE_MS`) from `200 ms` to `300 ms`.
+
+## 1.16.2-beta.6
+
+Hide sub-2% idle and pre-job coverage gaps on the status bar.
+
+### Fixed
+
+- **Status bar showing minor file gaps (e.g. `4,003/4,005`).** Idle Ready coverage and pre-job `catchUpPending` passes now reuse the centralized 2% threshold in `src/ui/catch-up-presentation.ts` (`isCompleteOrMinorCoverageGap` and `classifyCatchUpPresentation`) so sub-2% gaps stay quiet on the status bar while hover and Settings keep exact counts.
+
 ## 1.16.2-beta.5
 
 Clear stale `peerSyncPending` on contributor nodes and avoid `warmDeferred` lock under Energy Saver (#111).
