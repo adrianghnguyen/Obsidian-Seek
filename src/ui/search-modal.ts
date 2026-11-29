@@ -85,7 +85,7 @@ import {
 // render thread (iframe = same event loop) and on iOS the stage-1 binary scan is
 // synchronous too, so every fired search is costly. A wider debounce drops the
 // count of wasted in-flight embeds while the user is still typing.
-const DEBOUNCE_MS = Platform.isMobile ? 400 : 200;
+const DEBOUNCE_MS = Platform.isMobile ? 400 : 300;
 const INDEX_LOAD_POLL_MS = 750;
 
 // How long after the last keystroke (with results showing) we consider the query
@@ -966,7 +966,7 @@ export class SeekSearchModal extends Modal {
         if (!query.trim()) {
             // Invalidate any in-flight search, not just the debounce timer:
             // runSearch's stale check is `id !== currentSearch`, so without the
-            // bump a search dispatched 200 ms ago would paint results over the
+            // bump a search dispatched 300 ms ago would paint results over the
             // empty state the user just cleared to. Drop the search context too
             // so a click/capture can't reference results that aren't shown.
             this.currentSearch++;
