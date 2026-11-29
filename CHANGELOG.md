@@ -4,6 +4,18 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.2-beta.7
+
+Add search-modal query-to-alias and alias+link actions, and bump desktop search debounce to 300 ms.
+
+### Added
+
+- **Add query as alias from the search modal.** Added `Search: Add query as alias` and `Search: Add query as alias and insert link` (unbound by default, remappable in Settings → Hotkeys). Selected result rows now show inline dashed `+ "<query>"` and `+ & link` pills beside existing `aka` aliases, and all result rows expose both actions via right-click context menu. Queries strip inline Seek operators (`path:`, `tag:`, `#tag`, `[key:value]`, dates, `-negation`), preserve casing as written, and deduplicate case-insensitively via `app.fileManager.processFrontMatter`.
+
+### Changed
+
+- **Desktop search debounce.** Increased the desktop keystroke search debounce (`DEBOUNCE_MS`) from `200 ms` to `300 ms`.
+
 ## 1.16.2-beta.6
 
 Hide sub-2% idle and pre-job coverage gaps on the status bar.
