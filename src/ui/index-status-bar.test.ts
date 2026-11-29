@@ -382,6 +382,61 @@ describe('IndexStatusBar', () => {
         expect(root.querySelector(`.${INDEX_STATUS_BADGE_CLS}`)).toBeNull();
     });
 
+    it('hides file counts and the progress meter when Ready coverage has a sub-2% gap', () => {
+        const snap = buildIndexProgressSnapshot({
+            report: reportOf('ok'),
+            job: null,
+            speed: null,
+            coverage: { covered: 4003, total: 4005 },
+            inventoryFiles: 4003,
+            inventoryChunks: 16000,
+        });
+        const root = stubEl();
+        const bar = new IndexStatusBar();
+        bar.mount(root as unknown as HTMLElement, { ...hooks, getSnapshot: () => snap });
+        bar.hide();
+        expect(snap.phase).toBe('idle');
+        expect(root.querySelector('.seek-status-bar-files')?.textContent).toBe('Seek');
+        expect(root.querySelector('progress')?.className).toContain('is-hidden');
+        expect(root.querySelector('.seek-dot')?.className).toContain('seek-dot-good');
+        expect(root.querySelector(`.${INDEX_STATUS_BADGE_CLS}`)).toBeNull();
+    });
+
+    it('pre-job catchUpPending with a sub-2% gap paints quiet green glow, not 4,003/4,005', () => {
+        const report = IndexStatusReporter.compute({
+            booting: false,
+            hydrating: false,
+            goodEnough: true,
+            waitingForSidecar: false,
+            peerSyncPending: false,
+            health: 'healthy',
+            reason: null,
+            indexing: false,
+            catchUpPending: true,
+            searchableChunks: 16000,
+            inventoryFiles: 4003,
+            indexableNotes: 4005,
+            job: null,
+        });
+        const snap = buildIndexProgressSnapshot({
+            report,
+            job: null,
+            speed: null,
+            inventoryFiles: 4003,
+            indexableNotes: 4005,
+            coverage: { covered: 4003, total: 4005 },
+        });
+        const root = stubEl();
+        const bar = new IndexStatusBar();
+        bar.mount(root as unknown as HTMLElement, { ...hooks, getSnapshot: () => snap, getReport: () => report });
+        bar.refreshIdle();
+        expect(report.quietCatchUp).toBe(true);
+        expect(snap.phase).toBe('idle');
+        expect(root.querySelector('.seek-status-bar-files')?.textContent).toBe('Seek');
+        expect(root.querySelector(`.${INDEX_STATUS_BADGE_CLS}`)).toBeNull();
+        expect(root.querySelector('.seek-dot')?.className).toContain('seek-dot-glow');
+    });
+
     it('keeps coverage counts without a meter when idle Ready is incomplete', () => {
         const snap = buildIndexProgressSnapshot({
             report: reportOf('ok'),

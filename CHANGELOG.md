@@ -4,6 +4,14 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.2-beta.6
+
+Hide sub-2% idle and pre-job coverage gaps on the status bar.
+
+### Fixed
+
+- **Status bar showing minor file gaps (e.g. `4,003/4,005`).** Idle Ready coverage and pre-job `catchUpPending` passes now reuse the centralized 2% threshold in `src/ui/catch-up-presentation.ts` (`isCompleteOrMinorCoverageGap` and `classifyCatchUpPresentation`) so sub-2% gaps stay quiet on the status bar while hover and Settings keep exact counts.
+
 ## 1.16.2-beta.5
 
 Clear stale `peerSyncPending` on contributor nodes and avoid `warmDeferred` lock under Energy Saver (#111).
