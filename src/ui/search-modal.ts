@@ -8,7 +8,7 @@
 // serializes committed operator pills + free text back to the inline-filter
 // query string the search pipeline already parses.
 
-import { App, Modal, Notice, Platform, TFile, MarkdownView, MarkdownRenderer, Component, setIcon, setTooltip } from 'obsidian';
+import { App, Menu, Modal, Notice, Platform, TFile, MarkdownView, MarkdownRenderer, Component, setIcon, setTooltip } from 'obsidian';
 import type { ScoredChunk, SearchEntry, ClickEntry, SeekSettings } from '../types/types';
 import { MATCH_STRENGTH_MIN_NOTES } from '../types/types';
 import { makeSnippet, sanitizeSnippet, SNIPPET_PREVIEW_LIMITS } from '../render/snippet';
@@ -49,6 +49,12 @@ import {
 import { matchTitleAlias, matchNamePrefix } from '../search/fusion';
 import type { SearchPartial } from '../types/types';
 import { dedupeAliasesAgainstBasename, sliceResultAliases } from '../render/result-aliases';
+import {
+    appendFrontmatterAlias,
+    extractQueryAlias,
+    hasFrontmatterAliasOrTitle,
+    type AliasAddOutcome,
+} from './frontmatter-alias';
 import type { RecentSearches } from '../render/recents';
 import { indexLoadSpec, indexFooterStatus, isIndexWaitKind, type IndexLoadKind, type IndexLoadState } from './index-notice';
 import {
@@ -293,6 +299,7 @@ export class SeekSearchModal extends Modal {
     // a page at a time as it scrolls into view. selectedIndex never exceeds
     // shownCount-1 (moveSelection reveals before crossing the edge).
     private shownCount = 0;
+    private lastPaintedSelectedIndex = -1;
     // Expanded snippet lines for the open session (remappable; default Mod+Shift+E).
     private snippetExpanded = false;
     // Cached mark matcher for the current query (see snippetMarkRe).
@@ -1447,6 +1454,7 @@ export class SeekSearchModal extends Modal {
 
         // Keep the selection in range (clamp toward the top), then paint it.
         this.selectedIndex = Math.min(Math.max(0, this.selectedIndex), this.shownCount - 1);
+        this.lastPaintedSelectedIndex = -1;
         this.applySelection();
         this.updateSentinel();
     }
@@ -1543,8 +1551,31 @@ export class SeekSearchModal extends Modal {
         row.keycapsEl.hide();
         row.aliasHintEl.hide();
         el.addEventListener('click', e => {
-            if ((e.target as HTMLElement).closest('a, .seek-meta-alias-more')) return;
+            if ((e.target as HTMLElement).closest('a, .seek-meta-alias-more, .seek-meta-alias-add')) return;
             void this.openResult(row.data, this.rows.indexOf(row) + 1, resolveOpenTarget(e));
+        });
+        el.addEventListener('contextmenu', e => {
+            if (!row.data) return;
+            e.preventDefault();
+            const rank = this.rows.indexOf(row) + 1;
+            const menu = new Menu();
+            menu.addItem(item => {
+                item.setTitle('Add query as alias')
+                    .setIcon('tag')
+                    .onClick(() => {
+                        void this.addQueryAliasToResult(row.data, { andInsertLink: false, row, rank });
+                    });
+            });
+            if (!Platform.isMobile && canInsertLinkFromModal(this.app)) {
+                menu.addItem(item => {
+                    item.setTitle('Add query as alias & insert link')
+                        .setIcon('link')
+                        .onClick(() => {
+                            void this.addQueryAliasToResult(row.data, { andInsertLink: true, row, rank });
+                        });
+                });
+            }
+            menu.showAtMouseEvent(e);
         });
         el.addEventListener('mousemove', () => {
             const idx = this.rows.indexOf(row);
@@ -1637,6 +1668,12 @@ export class SeekSearchModal extends Modal {
         // Meta line: `created <date> · aka alias · #tag`. Rebuilt only when it changes.
         const created = fmtCreated(r.metadata?.created ?? null);
         const tags = r.metadata?.tags ?? [];
+        const isSelected = (rank - 1) === this.selectedIndex;
+        const queryAlias = isSelected ? this.currentQueryAlias() : null;
+        const canLink = !Platform.isMobile && canInsertLinkFromModal(this.app);
+        const already = queryAlias ? hasFrontmatterAliasOrTitle(r.metadata?.aliases, queryAlias, title) : null;
+        const hasAliasPills = showAliases && aliasSlice.visible.length > 0;
+        const showActionPills = isSelected && queryAlias != null;
         const metaSig = [
             created,
             tags.join(','),
@@ -1645,6 +1682,10 @@ export class SeekSearchModal extends Modal {
             row.aliasesExpanded ? '1' : '0',
             matchedAlias ?? '',
             showAliases ? '1' : '0',
+            isSelected ? '1' : '0',
+            queryAlias ?? '',
+            canLink ? '1' : '0',
+            already ?? '',
         ].join('|');
         if (row.metaEl.dataset.sig !== metaSig) {
             row.metaEl.dataset.sig = metaSig;
@@ -1662,31 +1703,63 @@ export class SeekSearchModal extends Modal {
                 c.appendText(created);
             }
 
-            if (showAliases && aliasSlice.visible.length > 0) {
+            if (hasAliasPills || showActionPills) {
                 appendDot();
                 const akaSeg = row.metaEl.createSpan({ cls: 'seek-meta-aka-seg' });
                 akaSeg.createSpan({ cls: 'seek-meta-lbl', text: 'aka' });
-                for (let ai = 0; ai < aliasSlice.visible.length; ai++) {
-                    const isMatched = hasTextQuery && matchedAlias != null && aliasSlice.visible[ai] === matchedAlias;
-                    akaSeg.createSpan({
-                        cls: isMatched ? 'seek-meta-alias-pill is-matched' : 'seek-meta-alias-pill',
-                        text: aliasSlice.visible[ai],
-                    });
+                if (hasAliasPills) {
+                    for (let ai = 0; ai < aliasSlice.visible.length; ai++) {
+                        const isMatched = hasTextQuery && matchedAlias != null && aliasSlice.visible[ai] === matchedAlias;
+                        akaSeg.createSpan({
+                            cls: isMatched ? 'seek-meta-alias-pill is-matched' : 'seek-meta-alias-pill',
+                            text: aliasSlice.visible[ai],
+                        });
+                    }
+                    if (!row.aliasesExpanded && aliasSlice.hiddenCount > 0) {
+                        const more = akaSeg.createSpan({ cls: 'seek-meta-alias-more', text: `+${aliasSlice.hiddenCount} more` });
+                        more.addEventListener('click', e => {
+                            e.stopPropagation();
+                            row.aliasesExpanded = true;
+                            this.applyRow(row, r, rank);
+                        });
+                    } else if (row.aliasesExpanded && canTruncate) {
+                        const less = akaSeg.createSpan({ cls: 'seek-meta-alias-more', text: 'less' });
+                        less.addEventListener('click', e => {
+                            e.stopPropagation();
+                            row.aliasesExpanded = false;
+                            this.applyRow(row, r, rank);
+                        });
+                    }
                 }
-                if (!row.aliasesExpanded && aliasSlice.hiddenCount > 0) {
-                    const more = akaSeg.createSpan({ cls: 'seek-meta-alias-more', text: `+${aliasSlice.hiddenCount} more` });
-                    more.addEventListener('click', e => {
-                        e.stopPropagation();
-                        row.aliasesExpanded = true;
-                        this.applyRow(row, r, rank);
-                    });
-                } else if (row.aliasesExpanded && canTruncate) {
-                    const less = akaSeg.createSpan({ cls: 'seek-meta-alias-more', text: 'less' });
-                    less.addEventListener('click', e => {
-                        e.stopPropagation();
-                        row.aliasesExpanded = false;
-                        this.applyRow(row, r, rank);
-                    });
+                if (showActionPills && queryAlias) {
+                    if (!already) {
+                        const addBtn = akaSeg.createEl('button', {
+                            type: 'button',
+                            cls: 'seek-meta-alias-add',
+                            text: `+ "${queryAlias}"`,
+                            attr: { 'aria-label': `Add "${queryAlias}" as alias` },
+                        });
+                        setTooltip(addBtn, 'Add query as alias (stays open)');
+                        addBtn.addEventListener('click', e => {
+                            e.stopPropagation();
+                            void this.addQueryAliasToResult(r, { andInsertLink: false, row, rank });
+                        });
+                    }
+                    if (canLink) {
+                        const linkBtn = akaSeg.createEl('button', {
+                            type: 'button',
+                            cls: 'seek-meta-alias-add seek-meta-alias-add-link',
+                            text: already ? '+ insert link' : '+ & link',
+                            attr: { 'aria-label': already ? 'Insert wikilink with query alias' : 'Add query as alias and insert wikilink' },
+                        });
+                        setTooltip(linkBtn, already
+                            ? 'Insert wikilink with query alias'
+                            : 'Add query as alias & insert wikilink');
+                        linkBtn.addEventListener('click', e => {
+                            e.stopPropagation();
+                            void this.addQueryAliasToResult(r, { andInsertLink: true, row, rank });
+                        });
+                    }
                 }
             }
 
@@ -1695,7 +1768,7 @@ export class SeekSearchModal extends Modal {
                 for (const t of tags) row.metaEl.createSpan({ cls: 'seek-meta-tag', text: `#${t}` });
             }
 
-            row.metaEl.toggle(created.length > 0 || tags.length > 0 || aliasSlice.visible.length > 0);
+            row.metaEl.toggle(created.length > 0 || tags.length > 0 || hasAliasPills || showActionPills);
         }
 
         // Score line, gated on the Display scores setting. Shows the calibrated
@@ -1865,6 +1938,17 @@ export class SeekSearchModal extends Modal {
                 if (!canInsertLinkFromModal(this.app)) return;
                 this.insertSelectedLink('searchAlias');
                 break;
+            case 'add-query-alias': {
+                const r = this.currentResults[this.selectedIndex];
+                if (r) void this.addQueryAliasToResult(r, { andInsertLink: false });
+                break;
+            }
+            case 'add-query-alias-insert-link': {
+                if (!canInsertLinkFromModal(this.app)) return;
+                const r = this.currentResults[this.selectedIndex];
+                if (r) void this.addQueryAliasToResult(r, { andInsertLink: true });
+                break;
+            }
             case 'expand-snippet': this.toggleSnippetExpand(); break;
             case 'toggle-preview-column': this.togglePreviewColumn(); break;
             case 'cycle-telescope-layout': this.cycleTelescopeLayout(); break;
@@ -1917,6 +2001,16 @@ export class SeekSearchModal extends Modal {
     // scroll=false to avoid a mousemove↔scroll feedback loop (see the row's
     // mousemove handler); keyboard nav leaves it on to chase off-screen rows.
     private applySelection(scroll = true): void {
+        const prev = this.lastPaintedSelectedIndex;
+        this.lastPaintedSelectedIndex = this.selectedIndex;
+        if (prev !== this.selectedIndex) {
+            if (prev >= 0 && this.rows[prev] && this.currentResults[prev]) {
+                this.applyRow(this.rows[prev], this.currentResults[prev], prev + 1);
+            }
+            if (this.selectedIndex >= 0 && this.rows[this.selectedIndex] && this.currentResults[this.selectedIndex]) {
+                this.applyRow(this.rows[this.selectedIndex], this.currentResults[this.selectedIndex], this.selectedIndex + 1);
+            }
+        }
         this.rows.forEach((row, i) => {
             row.el.toggleClass('is-selected', i === this.selectedIndex);
         });
@@ -2075,6 +2169,83 @@ export class SeekSearchModal extends Modal {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!(file instanceof TFile)) return '';
         return this.app.vault.cachedRead(file);
+    }
+
+    private currentQueryAlias(): string | null {
+        const raw = this.field?.getFreeText() ?? this.latestSearchEntry?.cleanedQuery ?? this.earlyCleanedQuery ?? '';
+        return extractQueryAlias(raw);
+    }
+
+    private async addQueryAliasToResult(
+        r: ScoredChunk,
+        opts?: { andInsertLink?: boolean; row?: SeekResultRow; rank?: number },
+    ): Promise<void> {
+        const alias = this.currentQueryAlias();
+        if (!alias) {
+            new Notice('Seek: type a search term to add as an alias');
+            return;
+        }
+        if (opts?.andInsertLink && !canInsertLinkFromModal(this.app)) {
+            new Notice('Seek: no active editor');
+            return;
+        }
+        const file = this.app.vault.getAbstractFileByPath(r.note_path);
+        if (!(file instanceof TFile) || !isInsertableMarkdownFile(file)) {
+            new Notice('Seek: cannot add alias to this result');
+            return;
+        }
+
+        let outcome = 'already-alias' as AliasAddOutcome;
+        try {
+            await this.app.fileManager.processFrontMatter(file, fm => {
+                outcome = appendFrontmatterAlias(fm as Record<string, unknown>, alias, file.basename);
+            });
+        } catch {
+            new Notice(`Seek: failed to update aliases on ${file.basename}`);
+            return;
+        }
+
+        if (outcome === 'added') {
+            if (!r.metadata) {
+                r.metadata = { tags: [], aliases: [], created: null, modified: null, properties: {} };
+            }
+            const existing = r.metadata.aliases ?? [];
+            if (!existing.some(a => a.trim().toLowerCase() === alias.toLowerCase())) {
+                r.metadata.aliases = [...existing, alias];
+            }
+            if (!this.closed) {
+                const targetRow = opts?.row ?? this.rows.find(row => row.data === r);
+                if (targetRow) {
+                    const rank = opts?.rank ?? (this.rows.indexOf(targetRow) + 1);
+                    if (rank > 0) this.applyRow(targetRow, r, rank);
+                }
+            }
+        }
+
+        if (opts?.andInsertLink) {
+            const link = buildNoteLink(this.app, file, {
+                subpath: resolveInsertLinkSubpath(r.heading_path, this.settings),
+                alias,
+            });
+            const inserted = insertLinkInEditor(this.app, link);
+            if (!inserted.ok) {
+                new Notice('Seek: no active editor');
+                return;
+            }
+            this.close();
+            new Notice(outcome === 'added'
+                ? `Seek: added alias "${alias}" to ${file.basename} & inserted link`
+                : `Seek: inserted link to ${file.basename}`);
+            return;
+        }
+
+        if (outcome === 'added') {
+            new Notice(`Seek: added alias "${alias}" to ${file.basename}`);
+        } else if (outcome === 'matches-title') {
+            new Notice(`Seek: "${alias}" already matches ${file.basename}`);
+        } else {
+            new Notice(`Seek: "${alias}" is already an alias on ${file.basename}`);
+        }
     }
 
     private insertSelectedLink(mode: InsertLinkMode): void {

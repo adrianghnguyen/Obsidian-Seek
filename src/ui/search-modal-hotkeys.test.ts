@@ -172,6 +172,27 @@ describe('search-modal-hotkeys', () => {
             expect(byLabel.has('new tab')).toBe(false);
             expect(byLabel.has('split')).toBe(false);
             expect(byLabel.has('link with alias')).toBe(false);
+            // Unbound by default: no footer hint until the user assigns a hotkey.
+            expect(byLabel.has('add alias')).toBe(false);
+            expect(byLabel.has('add alias & link')).toBe(false);
+        } finally {
+            (Platform as { isMobile: boolean }).isMobile = wasMobile;
+        }
+    });
+
+    it('surfaces add-query-alias hints only when the user binds hotkeys in Settings', () => {
+        const wasMobile = Platform.isMobile;
+        (Platform as { isMobile: boolean }).isMobile = false;
+        try {
+            const app = appWithHotkeys({
+                'seek:search-add-query-alias': [{ modifiers: ['Mod', 'Shift'], key: 'A' }],
+                'seek:search-add-query-alias-insert-link': [{ modifiers: ['Mod', 'Shift'], key: 'L' }],
+            });
+            const byLabel = new Map(
+                searchModalFooterHints(app, 'seek').map(h => [h.label, h]),
+            );
+            expect(byLabel.get('add alias')?.shedClass).toBe('seek-foot-grp-addalias');
+            expect(byLabel.get('add alias & link')?.shedClass).toBe('seek-foot-grp-addalias-link');
         } finally {
             (Platform as { isMobile: boolean }).isMobile = wasMobile;
         }

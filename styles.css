@@ -968,6 +968,37 @@
     text-decoration-color: currentColor;
 }
 
+.seek-meta-alias-add {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 4px;
+    border: 1px dashed color-mix(in srgb, var(--text-accent) 55%, transparent);
+    background: transparent;
+    color: var(--text-accent);
+    font: inherit;
+    line-height: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.seek-meta-alias-add:hover {
+    background: var(--text-accent);
+    border-style: solid;
+    border-color: var(--text-accent);
+    color: var(--text-on-accent);
+}
+
+.seek-meta-alias-add-link {
+    border-color: color-mix(in srgb, var(--background-modifier-border) 90%, transparent);
+    color: var(--text-muted);
+}
+
+.seek-meta-alias-add-link:hover {
+    background: transparent;
+    border-color: var(--text-accent);
+    color: var(--text-normal);
+}
+
 .seek-result-alias-hint {
     flex: 0 1 auto;
     font-size: 12px;
@@ -1357,9 +1388,11 @@
    hints change again. */
 @container (max-width: 820px) {
     .seek-foot-grp-autosuggest { display: none; }
+    .seek-foot-grp-addalias-link { display: none; }
 }
 @container (max-width: 680px) {
     .seek-foot-grp-insertlink { display: none; }
+    .seek-foot-grp-addalias { display: none; }
 }
 @container (max-width: 540px) {
     .seek-foot-grp-alt { display: none; }
