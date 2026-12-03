@@ -4,6 +4,26 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.2
+
+Stable 1.16.2: small-note packing (`packChunks`), v10 sidecar hydration, catch-up GPU scaling and contributor `peerSyncPending` fixes, sub-2% minor coverage gap status bar polish, and search-modal query-to-alias actions. Covers `1.16.2-beta.1`–`beta.7`.
+
+### Added
+
+- **Search modal query-to-alias actions.** Added `Search: Add query as alias` and `Search: Add query as alias and insert link` commands, inline `+ "<query>"` / `+ & link` pills on selected results, and right-click context menu actions.
+- **Scaling bottleneck diagnostics.** Added `diffDurationMs` and `scaling-health` classification on `index-complete` telemetry, `seek-report.md`, and Settings → Seek → Index.
+
+### Changed
+
+- **Small-note packing (`packChunks`).** Collapsed tiny multi-heading notes into single chunks (`CHUNKER_VERSION` 11) for incremental catch-up rebuilds.
+- **Desktop search debounce.** Increased desktop keystroke search debounce from `200 ms` to `300 ms`.
+
+### Fixed
+
+- **Catch-up GPU scaling & IDB contention.** Deferred `warmCaches` during active catch-up, protected `embedInFlightMax` from tiny-pass telemetry overrides, and batched desktop `tokenCounts` / GPU pipelining.
+- **Contributor devices & Energy Saver.** Cleared stale `peerSyncPending` on contributor nodes when producer sidecars are ready, and stopped holding `warmDeferred` indefinitely while `catchUpPending` is parked.
+- **v10 sidecar recovery & status bar counts.** Allowed v11 chunkers to hydrate from v10 sidecar producers, showed remaining/total counts on moderate (`>= 2%`) catch-up passes, and kept sub-2% gaps quiet on the status bar.
+
 ## 1.16.2-beta.7
 
 Add search-modal query-to-alias and alias+link actions, and bump desktop search debounce to 300 ms.
