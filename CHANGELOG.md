@@ -4,6 +4,15 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.3-beta.2
+
+Beta 1.16.3-beta.2: fixes empty search results right after plugin reload.
+
+### Fixed
+
+- **Post-reload cold-frame empty results.** `seek:search`, `seek:open` and `seek:insert-link` now report a warming state while the resident frame is still cold after boot, and warm caches before searching instead of returning zero results.
+- **Search without a BM25 cache.** `SearchQuery.search` falls back to the vault ladder instead of returning an empty list when the BM25 cache is not ready yet.
+
 ## 1.16.3-beta.1
 
 Beta 1.16.3-beta.1: EmbeddingGemma 2 document prompt and runtime fixes, YAML list parsing and noise cleanup, and multi-word search context ranking.
