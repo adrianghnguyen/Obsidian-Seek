@@ -360,7 +360,17 @@ function tokenSet(s: string, dropStopwords = false, derived = false): Set<string
     return out;
 }
 
-// |query ∩ title| / |title| when ALL query tokens are in the title, else 0.
+// Damping scale for graded partial-title matches on multi-word queries
+// (e.g. "[note title] + [context word]"). Strictly below TITLE_NAV_COVERAGE_MIN
+// (0.5) so partial-title hits earn meaningful ranking affinity without triggering
+// scroll-to-top title navigation or overtaking exact known-item title matches.
+export const PARTIAL_TITLE_SCALE = 0.45;
+
+// |query ∩ title| / |title| when ALL query tokens are in the title; for
+// multi-word queries where the query adds context words beyond the title
+// (all title content tokens matched, OR >=2 distinct query tokens match the
+// title), returns a damped partial score strictly below PARTIAL_TITLE_SCALE
+// instead of cliffing to 0.
 function coverage(qTokens: Set<string>, title: string): number {
     const t = tokenSet(title);                // canonical — the precision DENOMINATOR
     if (t.size === 0) return 0;
@@ -372,11 +382,29 @@ function coverage(qTokens: Set<string>, title: string): number {
     const matchable = tokenSet(title, false, true);
     let inter = 0;
     for (const tok of qTokens) if (matchable.has(tok)) inter++;
-    if (inter < qTokens.size) return 0; // require full query coverage (known-item gate)
-    // Clamped: a single derived match (e.g. "gpt4") can cover more canonical
-    // title tokens than it counts toward `inter`, which would otherwise let
-    // several such matches push the ratio above 1.
-    return Math.min(1, inter / t.size); // precision
+    if (inter === 0) return 0;
+    if (inter >= qTokens.size) {
+        // Clamped: a single derived match (e.g. "gpt4") can cover more canonical
+        // title tokens than it counts toward `inter`, which would otherwise let
+        // several such matches push the ratio above 1.
+        return Math.min(1, inter / t.size); // full query coverage (known-item gate)
+    }
+    // Partial coverage (multi-word query with extra context terms): fire only
+    // when EVERY content token of the title is present in the query (e.g.
+    // "eames project roadmap" vs "Eames Project", "memgraph cypher" vs "MemGraph")
+    // OR at least 2 distinct query tokens match the title (e.g. "spreedly billing
+    // reconciliation" vs "Billing customers at Spreedly"). A single accidental
+    // token overlap on a multi-token title ("alex workstreams" vs "Alex 1x1 ...")
+    // stays 0.
+    if (qTokens.size < 2) return 0;
+    const tContent = tokenSet(title, true);
+    const effectiveTitle = tContent.size > 0 ? tContent : t;
+    let titleHits = 0;
+    for (const tok of effectiveTitle) if (qTokens.has(tok)) titleHits++;
+    if (titleHits < effectiveTitle.size && inter < 2) return 0;
+    const qCov = inter / qTokens.size;
+    const tPrec = Math.min(1, inter / t.size);
+    return PARTIAL_TITLE_SCALE * qCov * tPrec;
 }
 
 export interface TitleAliasMatch {

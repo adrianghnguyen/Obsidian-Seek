@@ -521,7 +521,8 @@ export class SearchOrchestrator {
             // pass already clearDevice()'d at its start (prior reads null here), so
             // this only fires for the incremental case: wipe first so the meta write
             // below is never untrue relative to what's actually on disk.
-            if (staleSidecarFormat(prior, job.identity.sidecarFormat)) {
+            if (staleSidecarFormat(prior, job.identity.sidecarFormat)
+                || (prior !== null && !metaAccepts(prior, expectationFor(job.identity)))) {
                 await clearDevice(adapter, this.coord.dir!, this.logger.deviceId, { preserveSeqFloor: true });
             }
             await writeDeviceMeta(adapter, this.coord.dir!, {
@@ -1200,7 +1201,7 @@ export class SearchOrchestrator {
         };
 
         const TOKEN_PREP_WINDOW = 6;
-        const batchTokenCounter = createBatchedTokenCounter(ts => this.embedder.tokenCounts(ts));
+        const batchTokenCounter = createBatchedTokenCounter(ts => this.countRawTokens(ts));
         const shouldStopIncremental = (): boolean => mode === 'incremental'
             && ((budget.budgetMs !== undefined && performance.now() - overallStart > budget.budgetMs)
                 || (budget.shouldContinue !== undefined && !budget.shouldContinue()));
@@ -1529,6 +1530,7 @@ export class SearchOrchestrator {
             chunkerVersion: sawWholeCorpus ? identity.chunkerVersion : prevMeta.chunkerVersion,
             analyzerVersion: sawWholeCorpus ? identity.analyzerVersion : prevMeta.analyzerVersion,
             revision: sawWholeCorpus ? identity.revision : prevMeta.revision,
+            promptVersion: sawWholeCorpus ? identity.promptVersion : prevMeta.promptVersion,
             bgMean,
             bgStd,
         });
@@ -1868,6 +1870,7 @@ export class SearchOrchestrator {
                 chunkerVersion: id.chunkerVersion,
                 analyzerVersion: id.analyzerVersion,
                 revision: id.revision,
+                promptVersion: id.promptVersion,
                 bgMean: bg?.mean ?? m.bgMean,
                 bgStd: bg?.std ?? m.bgStd,
             });
@@ -2022,9 +2025,15 @@ export class SearchOrchestrator {
                 // mtime keeps them dirty until the full reindex re-stamps meta.
                 // A pre-stamp index (modelId undefined) is english-r2 by
                 // construction — same default as main.ts warnOnModelIndexDrift.
-                const metaModel = (await this.store.getMeta()).modelId ?? LEGACY_ENGLISH_MODEL_ID;
-                const modelDrift = opts.embed
-                    && this.embedder.loaded && metaModel !== this.embedder.modelId;
+                const storedMeta = await this.store.getMeta();
+                const metaModel = storedMeta.modelId ?? LEGACY_ENGLISH_MODEL_ID;
+                const liveId = pluginIdentity();
+                const storedId = identityFromMeta(storedMeta);
+                const modelDrift = opts.embed && this.embedder.loaded && !storeWasEmpty && (
+                    metaModel !== this.embedder.modelId
+                    || (storedId.promptVersion ?? 1) !== (liveId.promptVersion ?? 1)
+                    || (storedMeta.embeddingDim > 0 && storedMeta.embeddingDim !== liveId.dim)
+                );
                 if (opts.embed && !modelDrift && indexable.length > 0) {
                     const allDirty = indexable
                         .map(p => this.app.vault.getAbstractFileByPath(p))
@@ -2199,6 +2208,7 @@ export class SearchOrchestrator {
                         chunkerVersion: live ? live.chunkerVersion : prevMeta.chunkerVersion,
                         analyzerVersion: live ? live.analyzerVersion : prevMeta.analyzerVersion,
                         revision: live ? live.revision : prevMeta.revision,
+                        promptVersion: live ? live.promptVersion : prevMeta.promptVersion,
                         bgMean: prevMeta.bgMean,
                         bgStd: prevMeta.bgStd,
                     });
@@ -2731,6 +2741,12 @@ export class SearchOrchestrator {
         }
     }
 
+    private countRawTokens(texts: string[]): Promise<number[]> {
+        return typeof this.embedder.tokenCountsRaw === 'function'
+            ? this.embedder.tokenCountsRaw(texts)
+            : this.embedder.tokenCounts(texts);
+    }
+
     // F13: re-chunk each candidate and, if EVERY chunk's embed text is in the
     // carry-over map, write the chunks with their REUSED tiers (verbatim, no model
     // forward pass) and drop the file from the embed set. All-or-nothing per note,
@@ -2751,7 +2767,7 @@ export class SearchOrchestrator {
             let chunks = this.chunksFor(content, f.path, new Date(f.stat.mtime).toISOString());
             if (chunks.length === 0) continue;
             try {
-                chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
+                chunks = (await packChunks(chunks, ts => this.countRawTokens(ts))).chunks;
             } catch (e) {
                 await this.logger.appendError(`carryOver-tokenBudget:${f.path}`, e);
                 continue;

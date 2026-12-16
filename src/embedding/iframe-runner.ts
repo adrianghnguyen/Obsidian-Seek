@@ -124,6 +124,18 @@ export function selectQueryBucket(tokenCount: number): number {
     for (const b of QUERY_SEQ_BUCKETS) if (tokenCount <= b) return b;
     return QUERY_SEQ_BUCKETS[QUERY_SEQ_BUCKETS.length - 1];
 }
+
+// Maximum WebGPU batch size allowed for a given sequence bucket under a model's
+// total-tokens/batch dispatch limit (e.g. EmbeddingGemma 2 caps at 2560 <= 2700:
+// bucket 512 → 5, 384 → 6, ≤256 → 8). Always returns at least 1.
+export function maxBatchForBucket(
+    bucket: number,
+    maxWebgpuBatchTokens?: number | null,
+    maxBatch: number = WARMUP_BATCH_SIZES[WARMUP_BATCH_SIZES.length - 1],
+): number {
+    if (!maxWebgpuBatchTokens || maxWebgpuBatchTokens <= 0 || bucket <= 0) return maxBatch;
+    return Math.max(1, Math.min(maxBatch, Math.floor(maxWebgpuBatchTokens / bucket)));
+}
 const IFRAME_ID = 'seek-runtime-iframe';
 const READY_TIMEOUT_MS = 30_000;
 // Grace period before removing the srcdoc iframe from the DOM. Blank the document
@@ -503,6 +515,8 @@ export class IframeRunner {
                 revision: spec.revision,
                 pooling: spec.pooling,
                 textOnly: spec.textOnly,
+                maxWebgpuBatchTokens: spec.maxWebgpuBatchTokens ?? null,
+                queryPrefix: spec.queryPrefix,
             });
             this.iframe.srcdoc =
                 `<!DOCTYPE html><html><body><script type="module">${childScript}</script></body></html>`;

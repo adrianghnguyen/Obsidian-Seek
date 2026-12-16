@@ -2,6 +2,9 @@
 // Ported from Fast Find preview.ts patterns — classify, segment, caps, lazy lines.
 
 import type { TelescopePreviewDepth } from '../types/types';
+import { ENGLISH_STOPWORDS, depluralize, foldDiacritics } from '../search/bm25';
+import { seekTokenize } from '../search/tokenize';
+import { bestPassageLine, type PassageTerm } from './passage';
 
 /** Render budgets for each Display → telescope preview depth preset. */
 export interface TelescopePreviewLimits {
@@ -67,15 +70,35 @@ export function frontmatterLineRange(lines: string[]): { from: number; toExclusi
     return null;
 }
 
-/** Lowercase highlight terms from a cleaned query string (inline filters already stripped). */
+const WORD_CHAR_RE = /[\p{L}\p{M}\p{N}_]/u;
+
+/** Lowercase, diacritic-folded, stopword-free highlight terms from a cleaned query string. */
 export function telescopeQueryTerms(cleanedQuery: string): string[] {
-    const out: string[] = [];
-    for (const raw of cleanedQuery.split(/\s+/)) {
-        if (!raw || raw.startsWith('-')) continue;
-        const t = raw.replace(/["']/g, '').toLowerCase();
-        if (t.length >= MIN_TERM && !out.includes(t)) out.push(t);
-    }
-    return out;
+    // Strip bare `-term` negations before canonical tokenization so negated words
+    // are never highlighted.
+    const positive = cleanedQuery
+        .split(/\s+/)
+        .filter(tok => tok.length > 0 && !tok.startsWith('-'))
+        .join(' ');
+    const tokens = seekTokenize(positive, { derived: false });
+
+    const collect = (dropStopwords: boolean): string[] => {
+        const out: string[] = [];
+        for (const raw of tokens) {
+            const folded = foldDiacritics(raw.toLowerCase());
+            if (folded.length < MIN_TERM) continue;
+            if (dropStopwords && ENGLISH_STOPWORDS.has(folded)) continue;
+            if (!out.includes(folded)) out.push(folded);
+            const stem = depluralize(folded);
+            if (stem.length >= MIN_TERM && stem !== folded && !out.includes(stem)) {
+                out.push(stem);
+            }
+        }
+        return out;
+    };
+
+    const content = collect(true);
+    return content.length > 0 ? content : collect(false);
 }
 
 /** Classifies raw note lines into ATX headings, fenced code blocks, or text. */
@@ -103,19 +126,44 @@ export interface PreviewBudget {
     styles: number;
 }
 
-/** Finds non-overlapping query term highlight ranges on a line under the mark budget. */
+function isBoundaryMatch(text: string, start: number, len: number): boolean {
+    if (start > 0 && WORD_CHAR_RE.test(text[start - 1])) return false;
+    const end = start + len;
+    // Short 2-char terms ("up", "in") require a full word boundary on both sides
+    // so they never light up prefixes like "update" or "index". Longer terms
+    // allow prefix hits (e.g. "story" -> "stories", "data" -> "database").
+    if (len <= 2 && end < text.length && WORD_CHAR_RE.test(text[end])) return false;
+    return true;
+}
+
+function findNextBoundary(haystack: string, needle: string, from: number): number {
+    let at = haystack.indexOf(needle, from);
+    while (at >= 0) {
+        if (isBoundaryMatch(haystack, at, needle.length)) return at;
+        at = haystack.indexOf(needle, at + 1);
+    }
+    return -1;
+}
+
+/** Finds non-overlapping word-boundary query term highlight ranges on a line under the mark budget. */
 function markRanges(text: string, terms: string[], budget: PreviewBudget): [number, number][] {
     const lower = text.toLowerCase();
-    const usable = terms.filter((t) => t.length >= MIN_TERM);
+    const usable = terms
+        .map(t => foldDiacritics(t.toLowerCase()))
+        .filter((t, i, arr) => t.length >= MIN_TERM && arr.indexOf(t) === i);
     if (lower.length !== text.length || usable.length === 0) return [];
-    const next = usable.map((t) => lower.indexOf(t));
+    // Fold per-char when length-preserving so accented notes match unaccented terms
+    // without shifting character offsets.
+    const folded = foldDiacritics(lower);
+    const searchText = folded.length === text.length ? folded : lower;
+    const next = usable.map((t) => findNextBoundary(searchText, t, 0));
     const out: [number, number][] = [];
     let pos = 0;
     while (budget.marks > 0) {
         let best = -1;
         let len = 0;
         for (let k = 0; k < usable.length; k++) {
-            if (next[k] >= 0 && next[k] < pos) next[k] = lower.indexOf(usable[k], pos);
+            if (next[k] >= 0 && next[k] < pos) next[k] = findNextBoundary(searchText, usable[k], pos);
             const at = next[k];
             if (at >= 0 && (best < 0 || at < best || (at === best && usable[k].length > len))) {
                 best = at;
@@ -216,11 +264,52 @@ export function segmentPreviewLine(
 export interface PreviewPaintOptions {
     notePath: string;
     anchorLine: number | null;
+    /** Optional 0-based inclusive end line of the matched chunk for passage refinement. */
+    anchorEndLine?: number | null;
+    /** Optional IDF-weighted passage terms to refine scroll anchor inside the chunk. */
+    passageTerms?: PassageTerm[];
     terms: string[];
     /** When true, leading YAML front matter starts collapsed with an expand control. */
     collapseFrontmatter: boolean;
     /** Depth preset controlling how much of the note is rendered in the preview pane. */
     depth: TelescopePreviewDepth;
+}
+
+export interface PreviewAnchorInput {
+    anchorLine: number | null;
+    anchorEndLine?: number | null;
+    passageTerms?: PassageTerm[];
+    firstMarkLine: number;
+    fm?: { from: number; toExclusive: number } | null;
+    hideFm?: boolean;
+}
+
+/** Resolves the best 0-based preview scroll anchor line, refining chunk starts to the winning passage line. */
+export function resolvePreviewAnchorLine(rawLines: string[], input: PreviewAnchorInput): number {
+    if (rawLines.length === 0) return 0;
+    const { fm, hideFm, passageTerms } = input;
+    let anchor = input.anchorLine;
+    if (anchor == null || anchor < 0 || anchor >= rawLines.length) {
+        if (passageTerms && passageTerms.length > 0) {
+            const bodyStart = hideFm && fm ? Math.min(fm.toExclusive, rawLines.length - 1) : 0;
+            const rel = bestPassageLine(rawLines.slice(bodyStart).join('\n'), passageTerms);
+            if (rel !== null) return Math.min(rawLines.length - 1, bodyStart + rel);
+        }
+        anchor = input.firstMarkLine >= 0 ? input.firstMarkLine : 0;
+    } else if (passageTerms && passageTerms.length > 0) {
+        const chunkStart = hideFm && fm && anchor >= fm.from && anchor < fm.toExclusive
+            ? Math.min(fm.toExclusive, rawLines.length - 1)
+            : anchor;
+        const chunkEnd = input.anchorEndLine != null && input.anchorEndLine >= chunkStart
+            ? Math.min(rawLines.length, input.anchorEndLine + 1)
+            : Math.min(rawLines.length, chunkStart + 80);
+        const rel = bestPassageLine(rawLines.slice(chunkStart, chunkEnd).join('\n'), passageTerms);
+        if (rel !== null) anchor = chunkStart + rel;
+    }
+    if (hideFm && fm && anchor >= fm.from && anchor < fm.toExclusive) {
+        anchor = Math.min(fm.toExclusive, rawLines.length - 1);
+    }
+    return anchor;
 }
 
 /** rAF-coalesced lightweight DOM preview of vault note text for the search modal. */
@@ -351,13 +440,14 @@ export class TelescopePreviewPane {
             if (hideFm && fm && idx >= fm.from && idx < fm.toExclusive) return false;
             return ss.some((x) => x.mark);
         });
-        let anchor = opts.anchorLine;
-        if (anchor == null || anchor < 0 || anchor >= lines.length) {
-            anchor = markLine >= 0 ? markLine : 0;
-        }
-        if (hideFm && fm && anchor >= fm.from && anchor < fm.toExclusive) {
-            anchor = Math.min(fm.toExclusive, lines.length - 1);
-        }
+        const anchor = resolvePreviewAnchorLine(sliced, {
+            anchorLine: opts.anchorLine,
+            anchorEndLine: opts.anchorEndLine,
+            passageTerms: opts.passageTerms,
+            firstMarkLine: markLine,
+            fm,
+            hideFm,
+        });
         const lazyFrom = Math.max(anchor, 0) + LAZY_MARGIN;
         let target: HTMLElement | null = null;
         for (let i = 0; i < lines.length; i++) {

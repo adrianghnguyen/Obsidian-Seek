@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { IframeRunner, TRANSFORMERS_VERSION, buildChildScript, buildWorkerProbeScript, buildEmbedWorkerScript, isChromiumPowerPreferenceAdapterWarning, stripGpuPowerPreference, SOFT_DISPOSE_MS, WORKER_PROBE_TIMEOUT_MS, iframeRpcLane } from './iframe-runner';
+import { IframeRunner, TRANSFORMERS_VERSION, buildChildScript, buildWorkerProbeScript, buildEmbedWorkerScript, isChromiumPowerPreferenceAdapterWarning, stripGpuPowerPreference, SOFT_DISPOSE_MS, WORKER_PROBE_TIMEOUT_MS, iframeRpcLane, maxBatchForBucket } from './iframe-runner';
 
 // F5 — per-RPC timeout. A jetsam-killed iframe child never replies; without the
 // timeout the parent promise hangs forever, stranding the embed catch's
@@ -693,7 +693,7 @@ describe('embed worker script (buildEmbedWorkerScript)', () => {
     it('produces CLS-pooled normalized vectors and transfers them back', () => {
         const script = buildEmbedWorkerScript('https://cdn.example.com/tx', MODEL, REV, 384);
         expect(script).toContain('const POOLING = "cls"');
-        expect(script).toContain('pooling: POOLING');
+        expect(script).toContain("POOLING === 'mean'");
         expect(script).toContain('const TEXT_ONLY = false');
         expect(script).toMatch(/truncation: true, max_length: SEQ_CAP/);
         expect(script).toContain('function norm(v)');
@@ -745,5 +745,120 @@ describe('iframe child embed-worker relay', () => {
         // LOAD_RPC_TIMEOUT_MS (180 s) covers the whole test round trip.
         expect(script).toContain("embedWorkerRpc({ id: 'wtest-load', type: 'load' }, 180000)");
         expect(script).toContain("type: 'embed', text: String(text)");
+    });
+});
+
+describe('transformers.js 4.3.1 EmbeddingGemma 2 runtime fixes', () => {
+    const GEMMA_PROFILE = {
+        repo: 'onnx-community/embeddinggemma-2-ONNX',
+        revision: 'daa72c51243991dfcaf9f9137d2c573d8f7790c0',
+        pooling: 'mean' as const,
+        textOnly: true,
+        maxWebgpuBatchTokens: 2560,
+        queryPrefix: 'task: search result | query: ',
+    };
+
+    it('maxBatchForBucket caps batch size under maxWebgpuBatchTokens', () => {
+        expect(maxBatchForBucket(512, 2560)).toBe(5);
+        expect(maxBatchForBucket(384, 2560)).toBe(6);
+        expect(maxBatchForBucket(256, 2560)).toBe(8);
+        expect(maxBatchForBucket(512, null)).toBe(8);
+        expect(maxBatchForBucket(512, undefined)).toBe(8);
+        expect(maxBatchForBucket(4096, 2560)).toBe(1);
+    });
+
+    it('embedText uses explicit pipeline.tokenizer + pipeline.model (not pipeline._call which drops max_length)', () => {
+        const script = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        const fnStart = script.indexOf('async function embedText(text)');
+        const fnEnd = script.indexOf('function tokenizeEmbedBatch', fnStart);
+        expect(fnStart).toBeGreaterThan(-1);
+        expect(fnEnd).toBeGreaterThan(fnStart);
+        const body = script.slice(fnStart, fnEnd);
+        expect(body).not.toContain('await pipeline(text');
+        expect(body).toContain('pipeline.tokenizer(text, tokOpts)');
+        expect(body).toContain('pipeline.model(enc)');
+        expect(body).toContain('max_length: bucket');
+        expect(body).toContain('sentence_embedding');
+        expect(body).toContain('disposeOutputs(');
+    });
+
+    it('WebGPU warmup uses explicit tokenizer + model, enforces MAX_WEBGPU_BATCH_TOKENS, and skips bucket 8 with queryPrefix', () => {
+        const script = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        expect(script).toContain('const MAX_WEBGPU_BATCH_TOKENS = 2560');
+        expect(script).toContain('const HAS_QUERY_PREFIX = true');
+        const warmStart = script.indexOf('if (!skipWarmup)');
+        const warmEnd = script.indexOf('warmupMs = performance.now() - warmupStart', warmStart);
+        expect(warmStart).toBeGreaterThan(-1);
+        expect(warmEnd).toBeGreaterThan(warmStart);
+        const warmBody = script.slice(warmStart, warmEnd);
+        expect(warmBody).not.toContain('await pipeline(');
+        expect(warmBody).toContain('pipeline.tokenizer(');
+        expect(warmBody).toContain('pipeline.model(');
+        expect(warmBody).toContain('n * bucket > MAX_WEBGPU_BATCH_TOKENS');
+        expect(warmBody).toContain('HAS_QUERY_PREFIX && bucket <= 8');
+        expect(warmBody).toContain('disposeOutputs(');
+    });
+
+    it('tokenizeEmbedBatch passes explicit max_length: bucket on WASM (bounds Gemma 2 model_max_length=1e30)', () => {
+        const script = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        const fnStart = script.indexOf('function tokenizeEmbedBatch');
+        const fnEnd = script.indexOf('function meanPoolRows', fnStart);
+        const body = script.slice(fnStart, fnEnd);
+        expect(body).toContain('{ padding: true, truncation: true, max_length: bucket }');
+    });
+
+    it('poolEmbedBatch uses outputs.sentence_embedding for mean pooling and disposes unused tensors', () => {
+        const script = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        const fnStart = script.indexOf('function poolEmbedBatch');
+        const fnEnd = script.indexOf('let embedBatchTail', fnStart);
+        const body = script.slice(fnStart, fnEnd);
+        expect(body).toContain("POOLING === 'mean' && outputs.sentence_embedding");
+        expect(body).toContain('disposeOutputs(outputs, se)');
+        expect(body).toContain('disposeOutputs(outputs, null)');
+    });
+
+    it('runEmbedBatch splits oversized WebGPU batches above MAX_WEBGPU_BATCH_TOKENS', () => {
+        const script = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        const fnStart = script.indexOf('function runEmbedBatch');
+        const fnEnd = script.indexOf('async function tokenCounts', fnStart);
+        const body = script.slice(fnStart, fnEnd);
+        expect(body).toContain('MAX_WEBGPU_BATCH_TOKENS');
+        expect(body).toContain('texts.length * effectiveBucket > MAX_WEBGPU_BATCH_TOKENS');
+    });
+
+    it('EMBED_WORKER_BODY.embedOne uses explicit pipe.tokenizer + pipe.model and sentence_embedding fast path', () => {
+        const script = buildEmbedWorkerScript(
+            'https://cdn.example.com/tx',
+            GEMMA_PROFILE.repo,
+            GEMMA_PROFILE.revision,
+            768,
+            'mean',
+            true,
+        );
+        const fnStart = script.indexOf('async function embedOne');
+        const fnEnd = script.indexOf('async function handleEmbed', fnStart);
+        const body = script.slice(fnStart, fnEnd);
+        expect(body).not.toContain('await pipe(text');
+        expect(body).toContain('pipe.tokenizer(text');
+        expect(body).toContain('pipe.model(enc)');
+        expect(body).toContain('max_length: SEQ_CAP');
+        expect(body).toContain('outputs.sentence_embedding');
+        expect(body).toContain('disposeOutputs(');
+    });
+
+    it('emitted child and worker scripts parse as valid JavaScript (no syntax errors)', () => {
+        const childGemma = buildChildScript('https://example.com/cdn', 768, GEMMA_PROFILE);
+        const childGranite = buildChildScript('https://example.com/cdn', 384);
+        const workerGemma = buildEmbedWorkerScript(
+            'https://cdn.example.com/tx',
+            GEMMA_PROFILE.repo,
+            GEMMA_PROFILE.revision,
+            768,
+            'mean',
+            true,
+        );
+        expect(() => new Function(childGemma)).not.toThrow();
+        expect(() => new Function(childGranite)).not.toThrow();
+        expect(() => new Function(workerGemma)).not.toThrow();
     });
 });

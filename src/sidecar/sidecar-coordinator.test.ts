@@ -13,6 +13,8 @@ import { FakeVault, fakeEmbedder } from '../test-harness/scenario';
 import { SIDECAR_FORMAT } from './sidecar';
 import { writeDeviceMeta, expectationFor } from './sidecar-meta';
 import { setSidecarIndexRole } from '../embedding/platform';
+import { bindLiveModel, EMBEDDINGGEMMA_2, ML97_GBQ4 } from '../embedding/model-registry';
+import { identityFromMeta, identityMatches, pluginIdentity } from '../index/identity';
 
 const EXPECT = expectationFor();
 
@@ -428,6 +430,7 @@ describe('SidecarCoordinator', () => {
             expect(sweep.removed).toBe(0);
             expect(sweep.completed).toBe(true);
 
+            await orch.awaitWarmCachesIfInFlight();
             orch.dispose();
         });
     });
@@ -474,6 +477,160 @@ describe('SidecarCoordinator', () => {
             expect(result?.waitingForProducer || result?.acceptedProducers === 0).toBe(true);
             expect((await store.count()).chunks).toBe(1);
             expect(await store.getFileRecord('keep.md')).toBeTruthy();
+        });
+    });
+
+    describe('promptVersion persistence & tokenCountsRaw wiring', () => {
+        afterEach(() => {
+            bindLiveModel({ ...DEFAULT_SETTINGS, embeddingModelKey: ML97_GBQ4.key });
+        });
+
+        it('reindexAll persists promptVersion=2 into IndexStore meta and uses tokenCountsRaw', async () => {
+            const gemmaSettings = {
+                ...structuredClone(DEFAULT_SETTINGS),
+                embeddingModelKey: EMBEDDINGGEMMA_2.key,
+                embeddingOutputDim: 768,
+            };
+            bindLiveModel(gemmaSettings);
+
+            let rawCalls = 0;
+            let formattedCalls = 0;
+            const customEmbedder = {
+                ...fakeEmbedder(),
+                modelId: EMBEDDINGGEMMA_2.repo,
+                embedBatch: async (texts: string[]) => ({
+                    vectors: texts.map(() => new Float32Array(768).fill(1 / Math.sqrt(768))),
+                    iframeLatencyMs: 0,
+                }),
+                tokenCounts: async (texts: string[]) => {
+                    formattedCalls++;
+                    return texts.map(t => t.split(/\s+/).filter(Boolean).length + 8);
+                },
+                tokenCountsRaw: async (texts: string[]) => {
+                    rawCalls++;
+                    return texts.map(t => t.split(/\s+/).filter(Boolean).length + 2);
+                },
+            } as unknown as LocalEmbedder;
+
+            vault.write('Notes/GemmaNote.md', '# Gemma Note\n\nBody text long enough to clear the minimum chunk length gate cleanly.', 1000);
+            const orch = new SearchOrchestrator(app, store, customEmbedder, logger, gemmaSettings);
+            await orch.reindexAll();
+
+            const meta = await store.getMeta();
+            expect((meta as { promptVersion?: number }).promptVersion).toBe(2);
+            expect(identityMatches(identityFromMeta(meta), pluginIdentity())).toBe(true);
+            expect(rawCalls).toBeGreaterThan(0);
+            expect(formattedCalls).toBe(0);
+
+            await orch.awaitWarmCachesIfInFlight();
+            orch.dispose();
+        });
+
+        it('reindexDelta defers embeds on promptVersion drift instead of mixing v2 vectors into v1 IDB (Trap 2a)', async () => {
+            const gemmaSettings = {
+                ...structuredClone(DEFAULT_SETTINGS),
+                embeddingModelKey: EMBEDDINGGEMMA_2.key,
+                embeddingOutputDim: 768,
+            };
+            bindLiveModel(gemmaSettings);
+
+            let embedCalls = 0;
+            const customEmbedder = {
+                ...fakeEmbedder(),
+                modelId: EMBEDDINGGEMMA_2.repo,
+                embedBatch: async (texts: string[]) => {
+                    embedCalls++;
+                    return { vectors: texts.map(() => new Float32Array(768).fill(1 / Math.sqrt(768))), iframeLatencyMs: 0 };
+                },
+                tokenCountsRaw: async (texts: string[]) => texts.map(t => t.split(/\s+/).filter(Boolean).length + 2),
+            } as unknown as LocalEmbedder;
+
+            // Seed a non-empty promptVersion=1 (legacy missing) Gemma 2 index
+            await store.putBatchQuantized(
+                [{
+                    chunk_id: 'old-v1', title: 'Old', content: 'old body text', note_path: 'Notes/Old.md',
+                    heading_path: [], metadata: { tags: [], aliases: [], created: null, modified: null, properties: {} },
+                    start_line: 1, end_line: 2,
+                }],
+                [{ q: { q: new Int8Array(768), s: 1 }, bin: new Uint8Array(96) }],
+                { note_path: 'Notes/Old.md', mtimeMs: 1000, chunk_ids: ['old-v1'], contentHash: 'h' },
+            );
+            await store.setMeta({
+                embeddingDim: 768,
+                lastIndexedAt: '2026-10-01T00:00:00Z',
+                schemaVersion: 2,
+                modelId: EMBEDDINGGEMMA_2.repo,
+                chunkerVersion: 11,
+                revision: EMBEDDINGGEMMA_2.revision,
+                // promptVersion omitted -> 1 (stale vs live 2)
+            });
+
+            vault.write('Notes/NewEdit.md', '# New Edit\n\nBody text long enough to clear the minimum chunk gate cleanly.', 2000);
+            const orch = new SearchOrchestrator(app, store, customEmbedder, logger, gemmaSettings);
+            const res = await orch.reindexDelta(['Notes/NewEdit.md'], [], { embed: true });
+
+            expect(embedCalls).toBe(0);
+            expect(res.embedded).toBeNull();
+            expect(res.deferredEmbed).toBe(1);
+
+            orch.dispose();
+        });
+
+        it('sidecar flush wipes stale-promptVersion own shards before stamping promptVersion=2 meta (Trap 2b)', async () => {
+            const gemmaSettings = {
+                ...structuredClone(DEFAULT_SETTINGS),
+                sidecarEnabled: true,
+                embeddingModelKey: EMBEDDINGGEMMA_2.key,
+                embeddingOutputDim: 768,
+            };
+            bindLiveModel(gemmaSettings);
+
+            const indexDir = '.seek-test-index';
+            // Seed stale promptVersion=1 sidecar owned by THIS device
+            await writeDeviceMeta(adapter as never, indexDir, {
+                format: SIDECAR_FORMAT,
+                modelId: EMBEDDINGGEMMA_2.repo,
+                revision: EMBEDDINGGEMMA_2.revision,
+                chunkerVersion: 11,
+                dim: 768,
+                deviceId: logger.deviceId,
+                lastFullReindex: '2026-10-01T00:00:00Z',
+                // promptVersion omitted -> 1
+            });
+            await adapter.writeBinary(`${indexDir}/embeddings.${logger.deviceId}.0.bin`, new ArrayBuffer(800));
+            await adapter.write(`${indexDir}/index.${logger.deviceId}.jsonl`, '{"id":"stale-v1","dim":768,"shard":"device-test","seq":0,"off":0,"mtime":1}\n');
+
+            const customEmbedder = {
+                ...fakeEmbedder(),
+                modelId: EMBEDDINGGEMMA_2.repo,
+                embedBatch: async (texts: string[]) => ({
+                    vectors: texts.map(() => new Float32Array(768).fill(1 / Math.sqrt(768))),
+                    iframeLatencyMs: 0,
+                }),
+                tokenCountsRaw: async (texts: string[]) => texts.map(t => t.split(/\s+/).filter(Boolean).length + 2),
+            } as unknown as LocalEmbedder;
+
+            vault.write('Notes/Fresh.md', '# Fresh\n\nBody text long enough to clear the minimum chunk length gate cleanly.', 2000);
+            const orch = new SearchOrchestrator(app, store, customEmbedder, logger, gemmaSettings, null, indexDir);
+            await orch.reindexDelta(['Notes/Fresh.md'], [], { embed: true });
+
+            // Old shard 0 must be wiped (not coexisting with v2 meta) and jsonl must not retain stale-v1
+            expect(await adapter.exists(`${indexDir}/embeddings.${logger.deviceId}.0.bin`)).toBe(false);
+            const jsonl = await adapter.read(`${indexDir}/index.${logger.deviceId}.jsonl`);
+            expect(jsonl).not.toContain('stale-v1');
+
+            await orch.awaitWarmCachesIfInFlight();
+            orch.dispose();
+        });
+
+        it('IndexStore.forceReset wires onversionchange to null this.db cleanly (Trap 5)', async () => {
+            const res = await store.forceReset();
+            expect(res.error).toBeUndefined();
+            const rawDb = (store as unknown as { db: IDBDatabase | null }).db;
+            expect(rawDb).not.toBeNull();
+            // Simulate a cross-window versionchange event on the reopened handle
+            rawDb!.onversionchange?.({} as IDBVersionChangeEvent);
+            expect((store as unknown as { db: IDBDatabase | null }).db).toBeNull();
         });
     });
 });

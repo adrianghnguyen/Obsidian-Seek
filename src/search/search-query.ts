@@ -112,16 +112,143 @@ export interface SearchQueryOptions {
     [key: string]: unknown;
 }
 
-export function dedupByPath(rankedPool: ScoredChunk[], topK: number): ScoredChunk[] {
-    const seenPaths = new Set<string>();
-    const out: ScoredChunk[] = [];
-    for (const r of rankedPool) {
-        if (seenPaths.has(r.note_path)) continue;
-        seenPaths.add(r.note_path);
-        out.push(r);
-        if (out.length >= topK) break;
+export interface DedupByPathOptions {
+    /** Per-chunk bitmask of matched distinct query terms (from MultiFieldBM25). */
+    chunkTermMasks?: ReadonlyMap<string, number>;
+    /** Total indexed distinct query terms (denominator for cross-chunk coverage). */
+    totalQueryTerms?: number;
+}
+
+const MAX_TERM_AGG_BONUS = 0.08;
+const MAX_SIBLING_CORROB_BONUS = 0.025;
+const MAX_MULTI_CHUNK_BONUS = 0.09;
+const BODY_SELECT_MARGIN = 0.06;
+const BODY_BM25_DELTA = 0.03;
+
+function popcount32(x: number): number {
+    let n = x >>> 0;
+    let c = 0;
+    while (n !== 0) {
+        n &= n - 1;
+        c++;
+    }
+    return c;
+}
+
+export function applyBm25Coverage(
+    scores: Float64Array,
+    coverage: Float64Array,
+    enabled: boolean,
+): Float64Array {
+    if (!enabled) return scores;
+    const out = new Float64Array(scores.length);
+    for (let i = 0; i < scores.length; i++) {
+        out[i] = scores[i] * Math.pow(coverage[i], BM25_COVERAGE_POW);
     }
     return out;
+}
+
+export function dedupByPath(
+    rankedPool: ScoredChunk[],
+    topK: number,
+    opts?: DedupByPathOptions,
+): ScoredChunk[] {
+    if (rankedPool.length === 0 || topK <= 0) return [];
+
+    // Group pooled chunks by note_path while preserving ranked order within each note.
+    const groups = new Map<string, ScoredChunk[]>();
+    for (const r of rankedPool) {
+        let g = groups.get(r.note_path);
+        if (!g) {
+            g = [];
+            groups.set(r.note_path, g);
+        }
+        g.push(r);
+    }
+
+    const masks = opts?.chunkTermMasks;
+    const totalTerms = opts?.totalQueryTerms ?? 0;
+    const entries: Array<{ chunk: ScoredChunk; noteScore: number; origIdx: number }> = [];
+    let origIdx = 0;
+
+    for (const group of groups.values()) {
+        const best = group[0];
+        let bonus = 0;
+
+        if (group.length > 1) {
+            // (a1) Cross-chunk distinct-term coverage bonus: when sibling chunks
+            // of the same note together match more query terms than any single
+            // chunk alone, partially offset the per-chunk coverage^2 scatter tax.
+            if (masks && totalTerms > 1) {
+                let unionMask = 0;
+                let maxSingleCount = 0;
+                for (const c of group) {
+                    const m = masks.get(c.chunk_id) ?? 0;
+                    unionMask |= m;
+                    const cnt = popcount32(m);
+                    if (cnt > maxSingleCount) maxSingleCount = cnt;
+                }
+                const unionCount = popcount32(unionMask);
+                if (unionCount > maxSingleCount) {
+                    const extraCov = Math.min(1, (unionCount - maxSingleCount) / totalTerms);
+                    bonus += Math.min(MAX_TERM_AGG_BONUS, 0.12 * extraCov);
+                }
+            }
+
+            // (a2) Bounded sibling corroboration across distinct heading sections
+            // (hybrid-bearing queries only — exact-text search has hybrid=0).
+            const bestHybrid = best.ranking_signals.hybrid;
+            if (bestHybrid > 0) {
+                const seenSections = new Set<string>([(best.heading_path ?? []).join('\x1e')]);
+                let corrob = 0;
+                let k = 0;
+                for (let i = 1; i < group.length && k < 3; i++) {
+                    const c = group[i];
+                    if (c.lexicalOnly) continue;
+                    const secKey = (c.heading_path ?? []).join('\x1e');
+                    if (seenSections.has(secKey)) continue;
+                    if (c.ranking_signals.hybrid < 0.65 * bestHybrid) continue;
+                    seenSections.add(secKey);
+                    corrob += 0.015 * Math.pow(0.5, k);
+                    k++;
+                }
+                bonus += Math.min(MAX_SIBLING_CORROB_BONUS, corrob);
+            }
+
+            if (bonus > MAX_MULTI_CHUNK_BONUS) bonus = MAX_MULTI_CHUNK_BONUS;
+        }
+
+        // (b) Body-aware representative chunk selection: within a narrow margin
+        // of the note's top chunk, prefer a non-lexicalOnly chunk with stronger
+        // body/heading lexical evidence (since title/aliases/tags/properties are
+        // identical across chunks of the same note, higher BM25 or more matched
+        // terms proves stronger chunk-specific section context).
+        let rep = best;
+        let repMaskCount = masks ? popcount32(masks.get(rep.chunk_id) ?? 0) : 0;
+        if (group.length > 1) {
+            for (let i = 1; i < group.length; i++) {
+                const c = group[i];
+                if (best.score - c.score > BODY_SELECT_MARGIN) break;
+                if (c.lexicalOnly) continue;
+                const cMaskCount = masks ? popcount32(masks.get(c.chunk_id) ?? 0) : 0;
+                const betterThanLexOnly = Boolean(rep.lexicalOnly) && !c.lexicalOnly;
+                const strictlyMoreTerms = masks !== undefined && cMaskCount > repMaskCount;
+                const strongerBodyBm25 = cMaskCount >= repMaskCount
+                    && c.ranking_signals.bm25 > rep.ranking_signals.bm25 + BODY_BM25_DELTA;
+                if (betterThanLexOnly || strictlyMoreTerms || strongerBodyBm25) {
+                    rep = c;
+                    repMaskCount = cMaskCount;
+                }
+            }
+        }
+
+        const noteScore = Math.max(best.score, rep.score) + bonus;
+        const chosen = bonus > 0 || rep !== best ? { ...rep, score: noteScore } : rep;
+        entries.push({ chunk: chosen, noteScore, origIdx: origIdx++ });
+    }
+
+    entries.sort((a, b) => b.noteScore - a.noteScore || a.origIdx - b.origIdx);
+    return entries.slice(0, topK).map(e => e.chunk);
 }
 
 export function topKByScore(scores: Float64Array, chunks: ChunkMeta[], k: number): Array<{ chunk_id: string; score: number }> {
@@ -265,9 +392,10 @@ export class SearchQuery {
         bodies: ReadonlyMap<string, string> | null,
         cleanedQuery: string,
         signal?: AbortSignal,
+        idfOf: (term: string) => number = () => 0,
     ): Promise<void> {
         const snippetChars = SNIPPET_PREVIEW_LIMITS[this.settings.snippetPreview].chars;
-        const passageTerms = buildPassageTerms(cleanedQuery, () => 0);
+        const passageTerms = buildPassageTerms(cleanedQuery, idfOf);
         for (const r of results) {
             if (signal?.aborted) {
                 throw Object.assign(new Error('Query superseded'), { name: 'AbortError', code: 'ABORTED' });
@@ -359,13 +487,14 @@ export class SearchQuery {
         throwIfAborted();
         let lexPainted = false;
         if (lex) {
-            const { scores: bm25Scores, bound: bm25Bound } = lex.bm25.getScoresWithCoverage(cleanedQuery, {
+            const { scores: bm25Scores, coverage: bm25Coverage, bound: bm25Bound, matchedTermMask: bm25Masks, totalTerms: bm25TotalTerms } = lex.bm25.getScoresWithCoverage(cleanedQuery, {
                 boosts: this.bm25FieldBoosts(),
                 fuzzy: this.settings.fuzzyEnabled ? FUZZY_BY_LENGTH : false,
                 prefix: this.settings.prefixLastToken ? PREFIX_LAST_TOKEN : false,
             });
+            const effectiveBm25 = applyBm25Coverage(bm25Scores, bm25Coverage, this.settings.bm25Coverage);
             const caps = poolCaps(lex.chunks.length);
-            const bm25TopIdx = topNIndices(bm25Scores, caps.bm25, null);
+            const bm25TopIdx = topNIndices(effectiveBm25, caps.bm25, null);
             const recencyTopIdx = (this.delegates?.topByRecency ?? this.topByRecency.bind(this))(lex.chunks, caps.recency, null);
             const lexUnion = new Set<number>();
             for (const i of bm25TopIdx) lexUnion.add(i);
@@ -373,7 +502,9 @@ export class SearchQuery {
             if (lexUnion.size > 0) {
                 const lexIndices = Array.from(lexUnion);
                 const lexChunks = lexIndices.map(i => lex.chunks[i]);
-                const lexBm25 = lexIndices.map(i => bm25Scores[i]);
+                const lexBm25 = lexIndices.map(i => effectiveBm25[i]);
+                const lexMasks = new Map<string, number>();
+                for (const i of lexIndices) lexMasks.set(lex.chunks[i].chunk_id, bm25Masks[i]);
                 const zeroDense = new Float64Array(lexIndices.length);
                 const lexRankConfig = {
                     ...DEFAULT_RANKING_CONFIG,
@@ -390,9 +521,18 @@ export class SearchQuery {
                     lexRankConfig, bm25Bound,
                 );
                 for (const r of lexRanked) r.lexicalOnly = true;
-                const lexResults = dedupByPath(lexRanked, topK);
+                const lexResults = dedupByPath(lexRanked, topK, {
+                    chunkTermMasks: lexMasks,
+                    totalQueryTerms: bm25TotalTerms,
+                });
                 if (lexResults.length > 0) {
-                    await this.fillVaultSnippets(lexResults, lex.bodies, cleanedQuery, signal);
+                    await this.fillVaultSnippets(
+                        lexResults,
+                        lex.bodies,
+                        cleanedQuery,
+                        signal,
+                        t => lex.bm25.termDocFraction(t),
+                    );
                     throwIfAborted();
                     lexPainted = true;
                     if (namePainted && results.length > 0) {
@@ -923,7 +1063,13 @@ export class SearchQuery {
             return { results: [], entry };
         }
         const synEnabled = this.settings.synonymExpansion;
-        const { scores: bm25Scores, coverage: bm25Coverage, bound: bm25Bound } = this.cacheManager.bm25Cache!.getScoresWithCoverage(cleanedQuery, {
+        const {
+            scores: bm25Scores,
+            coverage: bm25Coverage,
+            bound: bm25Bound,
+            matchedTermMask: bm25Masks,
+            totalTerms: bm25TotalTerms,
+        } = this.cacheManager.bm25Cache!.getScoresWithCoverage(cleanedQuery, {
             boosts: this.bm25FieldBoosts(),
             fuzzy: this.settings.fuzzyEnabled ? FUZZY_BY_LENGTH : false,
             prefix: this.settings.prefixLastToken ? PREFIX_LAST_TOKEN : false,
@@ -931,7 +1077,9 @@ export class SearchQuery {
                 synonyms: { map: this.cacheManager.synonymCache.mates, weight: SYNONYM_WEIGHT },
             }),
         });
-        const bm25TopIdx = topNIndices(bm25Scores, caps.bm25, mask);
+        const applyCoverage = this.settings.bm25Coverage;
+        const effectiveBm25 = applyBm25Coverage(bm25Scores, bm25Coverage, applyCoverage);
+        const bm25TopIdx = topNIndices(effectiveBm25, caps.bm25, mask);
         const bm25Ms = performance.now() - bm25Start;
 
         const recencyTopIdx = runTopByRecency(orderedChunks, caps.recency, mask);
@@ -954,7 +1102,9 @@ export class SearchQuery {
             if (lexUnion.size > 0) {
                 const lexIndices = Array.from(lexUnion);
                 const lexChunks = lexIndices.map(i => orderedChunks[i]);
-                const lexBm25 = lexIndices.map(i => bm25Scores[i]);
+                const lexBm25 = lexIndices.map(i => effectiveBm25[i]);
+                const lexMasks = new Map<string, number>();
+                for (const i of lexIndices) lexMasks.set(orderedChunks[i].chunk_id, bm25Masks[i]);
                 const zeroDense = new Float64Array(lexIndices.length);
                 const lexPoolSize = Math.min(caps.binary + caps.bm25 + caps.recency, lexIndices.length);
                 const { results: lexRanked } = rank(
@@ -962,14 +1112,17 @@ export class SearchQuery {
                     cleanedQuery, lexPoolSize, lexRankConfig, bm25Bound,
                 );
                 for (const r of lexRanked) r.lexicalOnly = true;
-                const lexResults = dedupByPath(lexRanked, topK);
+                const lexResults = dedupByPath(lexRanked, topK, {
+                    chunkTermMasks: lexMasks,
+                    totalQueryTerms: bm25TotalTerms,
+                });
                 if (lexResults.length > 0) {
                     await runHydrateBodies(lexResults);
                     throwIfAborted();
                     const snippetChars = SNIPPET_PREVIEW_LIMITS[this.settings.snippetPreview].chars;
-                    const passageTerms = buildPassageTerms(cleanedQuery, () => 0);
+                    const passageTerms = buildPassageTerms(
+                        cleanedQuery, t => this.cacheManager.bm25Cache?.termDocFraction(t) ?? 0);
                     for (const r of lexResults) r.snippet = makeSnippet(r.content, passageTerms, snippetChars);
-                    lexPartialMsStart;
                     await onPartial({
                         results: lexResults,
                         source: 'lexical',
@@ -1044,14 +1197,15 @@ export class SearchQuery {
         const candidateChunks: ChunkMeta[] = [];
         const candidateFp32: Float32Array[] = [];
         const candidateBm25: number[] = [];
-        const applyCoverage = this.settings.bm25Coverage;
+        const candidateMasks = new Map<string, number>();
         for (let i = 0; i < candidateIndices.length; i++) {
             const idx = candidateIndices[i];
             const aligned = alignCandidate(orderedChunks[idx], fp32Maybe[i], queryVec.length);
             if (!aligned) continue;
             candidateChunks.push(aligned.chunk);
             candidateFp32.push(aligned.missingFp32 ? zeroFp32 : (fp32Maybe[i] as Float32Array));
-            candidateBm25.push(applyCoverage ? bm25Scores[idx] * Math.pow(bm25Coverage[idx], BM25_COVERAGE_POW) : bm25Scores[idx]);
+            candidateBm25.push(effectiveBm25[idx]);
+            candidateMasks.set(aligned.chunk.chunk_id, bm25Masks[idx]);
         }
         const alignMs = performance.now() - alignStart;
 
@@ -1081,7 +1235,10 @@ export class SearchQuery {
         );
         const fusionMs = performance.now() - fusionStart;
 
-        const results = dedupByPath(rankedPool, topK);
+        const results = dedupByPath(rankedPool, topK, {
+            chunkTermMasks: candidateMasks,
+            totalQueryTerms: bm25TotalTerms,
+        });
 
         await runHydrateBodies(results);
         throwIfAborted();

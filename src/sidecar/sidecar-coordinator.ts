@@ -328,6 +328,7 @@ export class SidecarCoordinator {
                 chunkerVersion: id.chunkerVersion,
                 analyzerVersion: id.analyzerVersion,
                 revision: id.revision,
+                promptVersion: id.promptVersion,
             });
         }
         // Inherit display calibration from the producer when this device has none
@@ -397,6 +398,7 @@ export class SidecarCoordinator {
                         chunkerVersion: id.chunkerVersion,
                         analyzerVersion: id.analyzerVersion,
                         revision: id.revision,
+                        promptVersion: id.promptVersion,
                     });
                     return this.hydrateSidecarExclusive({ skipProducerWait: true });
                 },
@@ -621,6 +623,12 @@ export class SidecarCoordinator {
         return result;
     }
 
+    private countRawTokens(texts: string[]): Promise<number[]> {
+        return typeof this.embedder.tokenCountsRaw === 'function'
+            ? this.embedder.tokenCountsRaw(texts)
+            : this.embedder.tokenCounts(texts);
+    }
+
     private async reChunkOneLiveFile(
         f: TFile,
         countTokens: (texts: string[]) => Promise<number[]>,
@@ -662,7 +670,7 @@ export class SidecarCoordinator {
         for (let i = 0; i < files.length; i += TOKEN_COUNTS_BATCH) {
             if (++sinceYield >= 8) { sinceYield = 0; await cheapYield(); }
             const batch = files.slice(i, i + TOKEN_COUNTS_BATCH);
-            const batcher = createBatchedTokenCounter(ts => this.embedder.tokenCounts(ts));
+            const batcher = createBatchedTokenCounter(ts => this.countRawTokens(ts));
             const results = await Promise.all(
                 batch.map(f => {
                     filesWalked++;
@@ -712,7 +720,7 @@ export class SidecarCoordinator {
             }
             if (++sinceYield >= 8) { sinceYield = 0; await cheapYield(); }
             const batch = files.slice(i, i + TOKEN_COUNTS_BATCH);
-            const batcher = createBatchedTokenCounter(ts => this.embedder.tokenCounts(ts));
+            const batcher = createBatchedTokenCounter(ts => this.countRawTokens(ts));
             const results = await Promise.all(batch.map(async ref => {
                 if (shouldStop?.()) return { note: null as ReChunkedNote | null, skipped: false, abortWalk: false, stopped: true };
                 const f = this.app.vault.getAbstractFileByPath(ref.path);
@@ -794,7 +802,7 @@ export class SidecarCoordinator {
             let chunks = this.chunksFor(content, f.path, new Date(f.stat.mtime).toISOString());
             if (chunks.length === 0) continue;
             try {
-                chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
+                chunks = (await packChunks(chunks, ts => this.countRawTokens(ts))).chunks;
             } catch (e) {
                 complete = false;
                 await this.logger.appendError(`collectLiveIds-tokenBudget:${f.path}`, e);
@@ -816,6 +824,9 @@ export class SidecarCoordinator {
                   meta.modelId !== expect.modelId ? `model ${meta.modelId}≠${expect.modelId}` : '',
                   meta.chunkerVersion !== expect.chunkerVersion ? `chunker v${meta.chunkerVersion}≠v${expect.chunkerVersion}` : '',
                   meta.dim !== expect.dim ? `dim ${meta.dim}≠${expect.dim}` : '',
+                  (meta.promptVersion ?? 1) !== (expect.promptVersion ?? 1)
+                      ? `prompt v${meta.promptVersion ?? 1}≠v${expect.promptVersion ?? 1}`
+                      : '',
               ]
                   .filter(Boolean)
                   .join(', ');
@@ -961,7 +972,7 @@ export class SidecarCoordinator {
             if (chunks.length === 0) continue;
             if (tokenizerReady) {
                 try {
-                    chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
+                    chunks = (await packChunks(chunks, ts => this.countRawTokens(ts))).chunks;
                 } catch (e) {
                     await this.logger.appendError(`dedupViaSidecar-tokenBudget:${f.path}`, e);
                     continue;

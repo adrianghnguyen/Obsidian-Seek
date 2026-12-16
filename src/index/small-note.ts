@@ -35,7 +35,8 @@
 
 import type { Chunk } from '../types/types';
 import { chunkIdFor } from './chunker';
-import { enforceTokenBudget, type CountTokens, type TokenBudgetResult } from './token-budget';
+import { enforceTokenBudget, TOKEN_BUDGET, type CountTokens, type TokenBudgetResult } from './token-budget';
+import { currentModelSpec, type ModelSpec } from '../embedding/model-registry';
 
 export const SMALL_NOTE_TOKENS = 64;
 
@@ -134,6 +135,10 @@ export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountToke
 // The producer pipeline after chunkContent: small-note collapse, then the
 // 512-token budget. Every path that needs chunk_ids to match what indexing wrote
 // goes through this one function.
-export async function packChunks(chunks: Chunk[], countTokens: CountTokens): Promise<TokenBudgetResult> {
-    return enforceTokenBudget(await collapseSmallNotes(chunks, countTokens), countTokens);
+export async function packChunks(
+    chunks: Chunk[],
+    countTokens: CountTokens,
+    spec: ModelSpec = currentModelSpec(),
+): Promise<TokenBudgetResult> {
+    return enforceTokenBudget(await collapseSmallNotes(chunks, countTokens), countTokens, TOKEN_BUDGET, spec);
 }

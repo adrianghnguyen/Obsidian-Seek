@@ -681,3 +681,99 @@ describe('MarkdownChunker — list-valued properties stored for the matcher (v10
         expect(chunk.metadata.aliases).toEqual(['B']);
     });
 });
+
+describe('MarkdownChunker — YAML frontmatter robustness & noise filtering', () => {
+    it('parses 0-indent YAML lists for aliases, topics, categories, tags, and custom props', () => {
+        const note = [
+            '---',
+            'aliases:',
+            '- PMBOK',
+            '- PMBOK Guide',
+            'author:',
+            '- Project Management Institute',
+            'categories:',
+            '- "[[Books|Books]]"',
+            'topics:',
+            '- "[[Project Management]]"',
+            'tags:',
+            '- waterfall',
+            '---',
+            'A comprehensive body of knowledge covering project management processes and phases.',
+        ].join('\n');
+        const [chunk] = chunker.chunkContent(note, 'Notes/Books/PMBOK.md');
+        expect(chunk.metadata.aliases).toEqual(['PMBOK', 'PMBOK Guide']);
+        expect(chunk.metadata.tags).toEqual(['waterfall']);
+        expect(chunk.metadata.properties.author).toEqual(['Project Management Institute']);
+        expect(chunk.metadata.properties.categories).toEqual(['[[Books|Books]]']);
+        expect(chunk.metadata.properties.topics).toEqual(['[[Project Management]]']);
+        expect(chunk.title).toBe('PMBOK | PMBOK | PMBOK Guide');
+        expect(chunk.denseSuffix).toContain('Project Management Institute');
+        expect(chunk.denseSuffix).toContain('Books');
+        expect(chunk.denseSuffix).toContain('waterfall');
+    });
+
+    it('handles multiline YAML folded/literal scalars and wrapped list/plain continuations', () => {
+        const note = [
+            '---',
+            'description: >-',
+            '  Logical abstraction over physical tables that',
+            '  standardizes business definitions and metrics.',
+            'summary: First line of summary',
+            '  continued on the second line.',
+            'aliases:',
+            '- Long wrapped',
+            '  alias name',
+            '- Short alias',
+            '---',
+            'This note explores semantic layers and governed enterprise definitions in detail.',
+        ].join('\n');
+        const [chunk] = chunker.chunkContent(note, 'Notes/Semantic.md');
+        expect(chunk.metadata.properties.description).toBe(
+            'Logical abstraction over physical tables that standardizes business definitions and metrics.',
+        );
+        expect(chunk.metadata.properties.summary).toBe(
+            'First line of summary continued on the second line.',
+        );
+        expect(chunk.metadata.aliases).toEqual(['Long wrapped alias name', 'Short alias']);
+        expect(chunk.denseSuffix).toContain('Logical abstraction over physical tables');
+    });
+
+    it('keeps unquoted scalar wikilinks intact instead of misparsing as inline arrays', () => {
+        const note = [
+            '---',
+            'city: [[Notes/Places/Austin|ATX]]',
+            'region: [[Texas]]',
+            'tags: [travel, food]',
+            '---',
+            'Exploring restaurants and live music venues across central Texas neighborhoods.',
+        ].join('\n');
+        const [chunk] = chunker.chunkContent(note, 'Notes/Trip.md');
+        expect(chunk.metadata.properties.city).toBe('[[Notes/Places/Austin|ATX]]');
+        expect(chunk.metadata.properties.region).toBe('[[Texas]]');
+        expect(chunk.metadata.tags).toEqual(['travel', 'food']);
+        expect(chunk.denseSuffix).toContain('Austin');
+        expect(chunk.denseSuffix).toContain('Texas');
+        expect(chunk.denseSuffix).not.toContain('[Notes/');
+    });
+
+    it('drops literal null values and vault machinery keys from denseSuffix', () => {
+        const note = [
+            '---',
+            'description: null',
+            'location: NULL',
+            'alias-helper-key: 3D secure.md',
+            'linter-yaml-title-alias: 3D Secure title',
+            'work-log: Weekly Work Log 2026',
+            'cover: https://books.google.com/cover.jpg',
+            'localCover: Storage/covers/book.jpg',
+            'topic: payments',
+            '---',
+            'Details on 3D Secure authentication flows and cardholder verification protocols.',
+        ].join('\n');
+        const [chunk] = chunker.chunkContent(note, 'Notes/3D secure.md');
+        expect(chunk.denseSuffix).toBe('payments');
+        expect(chunk.denseSuffix).not.toMatch(/\bnull\b/i);
+        expect(chunk.denseSuffix).not.toContain('Weekly');
+        expect(chunk.denseSuffix).not.toContain('Storage');
+    });
+});

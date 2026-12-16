@@ -286,18 +286,62 @@ const EMBED_WORKER_BODY = [
     "    return v;",
     "}",
     "",
+    "function disposeOutputs(outputs, keep) {",
+    "    if (!outputs || typeof outputs !== 'object') return;",
+    "    for (const key of Object.keys(outputs)) {",
+    "        const t = outputs[key];",
+    "        if (t && t !== keep && typeof t.dispose === 'function') {",
+    "            try { t.dispose(); } catch (_) {}",
+    "        }",
+    "    }",
+    "}",
+    "",
     "async function embedOne(text) {",
     "    await ensurePipeline();",
-    "    const out = await pipe(text, {",
-    "        pooling: POOLING, normalize: true,",
+    "    // Tokenize explicitly — tx.js FeatureExtractionPipeline._call drops",
+    "    // padding/max_length, and EmbeddingGemma 2 sets model_max_length=1e30.",
+    "    const enc = await pipe.tokenizer(text, {",
     "        padding: 'max_length', truncation: true, max_length: SEQ_CAP,",
     "    });",
-    "    const d = out.dims;",
-    "    const dim = d[d.length - 1];",
-    "    if (dim < EMBED_DIM) throw new Error('model dim ' + dim + ' < EMBED_DIM ' + EMBED_DIM);",
+    "    const outputs = await pipe.model(enc);",
+    "    if (POOLING === 'mean' && outputs.sentence_embedding && outputs.sentence_embedding.dims && outputs.sentence_embedding.dims.length >= 2) {",
+    "        const se = outputs.sentence_embedding;",
+    "        disposeOutputs(outputs, se);",
+    "        const dim = se.dims[se.dims.length - 1];",
+    "        if (dim < EMBED_DIM) { if (typeof se.dispose === 'function') se.dispose(); throw new Error('model dim ' + dim + ' < EMBED_DIM ' + EMBED_DIM); }",
+    "        const vec = new Float32Array(EMBED_DIM);",
+    "        vec.set(se.data.subarray(0, EMBED_DIM));",
+    "        if (typeof se.dispose === 'function') se.dispose();",
+    "        return norm(vec);",
+    "    }",
+    "    const lhs = outputs.last_hidden_state || outputs.logits || outputs.token_embeddings;",
+    "    if (!lhs || !lhs.dims || lhs.dims.length < 3) {",
+    "        disposeOutputs(outputs, null);",
+    "        throw new Error('embedOne: model output missing last_hidden_state');",
+    "    }",
+    "    const seqLength = lhs.dims[1];",
+    "    const dim = lhs.dims[2];",
+    "    if (dim < EMBED_DIM) {",
+    "        disposeOutputs(outputs, null);",
+    "        throw new Error('model dim ' + dim + ' < EMBED_DIM ' + EMBED_DIM);",
+    "    }",
+    "    const data = lhs.data;",
     "    const vec = new Float32Array(EMBED_DIM);",
-    "    vec.set(new Float32Array(out.data.buffer, out.data.byteOffset, EMBED_DIM));",
-    "    if (typeof out.dispose === 'function') out.dispose();",
+    "    if (POOLING === 'mean') {",
+    "        const mask = enc.attention_mask.data;",
+    "        for (let k = 0; k < EMBED_DIM; k++) {",
+    "            let sum = 0, count = 0;",
+    "            for (let j = 0; j < seqLength; j++) {",
+    "                const attn = Number(mask[j]);",
+    "                count += attn;",
+    "                sum += data[j * dim + k] * attn;",
+    "            }",
+    "            vec[k] = count > 0 ? sum / count : 0;",
+    "        }",
+    "    } else {",
+    "        for (let k = 0; k < EMBED_DIM; k++) vec[k] = data[k];",
+    "    }",
+    "    disposeOutputs(outputs, null);",
     "    return norm(vec);",
     "}",
     "async function handleEmbed(req) {",
@@ -365,6 +409,8 @@ export interface ChildEmbedProfile {
     revision: string | null;
     pooling: EmbeddingPooling;
     textOnly: boolean;
+    maxWebgpuBatchTokens?: number | null;
+    queryPrefix?: string;
 }
 
 export function buildChildScript(cdnUrl: string, outputDim: number, profile?: Partial<ChildEmbedProfile>): string {
@@ -372,6 +418,10 @@ export function buildChildScript(cdnUrl: string, outputDim: number, profile?: Pa
     const revision = profile?.revision !== undefined ? profile.revision : ACTIVE_MODEL_SPEC.revision;
     const pooling = profile?.pooling ?? 'cls';
     const textOnly = profile?.textOnly ?? false;
+    const maxWebgpuBatchTokens = profile?.maxWebgpuBatchTokens !== undefined
+        ? profile.maxWebgpuBatchTokens
+        : (ACTIVE_MODEL_SPEC.maxWebgpuBatchTokens ?? null);
+    const hasQueryPrefix = Boolean(profile?.queryPrefix !== undefined ? profile.queryPrefix : ACTIVE_MODEL_SPEC.queryPrefix);
     // Script body runs INSIDE the iframe. It imports transformers.js from CDN,
     // owns pipeline state, and responds to postMessage RPCs from the parent.
     // The ${...} substitutions below pin the warmup grid AND the output dimension
@@ -497,6 +547,8 @@ if (navigator.gpu && typeof GPUAdapter !== 'undefined') {
 const OUTPUT_DIM = ${JSON.stringify(outputDim)};
 const POOLING = ${JSON.stringify(pooling)};
 const TEXT_ONLY = ${textOnly ? 'true' : 'false'};
+const MAX_WEBGPU_BATCH_TOKENS = ${JSON.stringify(maxWebgpuBatchTokens)};
+const HAS_QUERY_PREFIX = ${hasQueryPrefix ? 'true' : 'false'};
 
 // Dtype ladder for WebGPU. tryWebgpu walks this in order and accepts the
 // first dtype whose shaders compile.
@@ -562,6 +614,16 @@ function sliceAndRenormalize(vec, targetDim) {
     norm = Math.sqrt(norm);
     if (norm > 0) for (let i = 0; i < targetDim; i++) sliced[i] /= norm;
     return sliced;
+}
+
+function disposeOutputs(outputs, keep) {
+    if (!outputs || typeof outputs !== 'object') return;
+    for (const key of Object.keys(outputs)) {
+        const t = outputs[key];
+        if (t && t !== keep && typeof t.dispose === 'function') {
+            try { t.dispose(); } catch (_) {}
+        }
+    }
 }
 
 // tx.js 4.x serializes every session creation through a module-level
@@ -783,24 +845,30 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
                             for (const n of WARMUP_BATCH_SIZES) {
                                 const batch = Array(n).fill('warmup');
                                 for (const bucket of SEQ_BUCKETS) {
+                                    if (MAX_WEBGPU_BATCH_TOKENS && n * bucket > MAX_WEBGPU_BATCH_TOKENS) continue;
                                     try {
-                                        await pipeline(batch, {
-                                            pooling: POOLING, normalize: true,
+                                        const enc = await pipeline.tokenizer(batch, {
                                             padding: 'max_length', truncation: true, max_length: bucket,
                                         });
+                                        const out = await pipeline.model(enc);
+                                        disposeOutputs(out, null);
                                     } catch (_) { /* non-fatal — live call compiles on first use */ }
                                 }
                             }
                             // Query path is batch=1 on QUERY_SEQ_BUCKETS; the loop
                             // above already warmed every (1 × SEQ_BUCKETS) shape, so
                             // only the query-only floors (8, 16) need compiling here.
+                            // Models with a queryPrefix (e.g. EmbeddingGemma 2) already
+                            // exceed 8 tokens with <bos>+prefix+<eos>, so skip bucket 8.
                             for (const bucket of QUERY_SEQ_BUCKETS) {
                                 if (SEQ_BUCKETS.includes(bucket)) continue;
+                                if (HAS_QUERY_PREFIX && bucket <= 8) continue;
                                 try {
-                                    await pipeline(['warmup'], {
-                                        pooling: POOLING, normalize: true,
+                                    const enc = await pipeline.tokenizer(['warmup'], {
                                         padding: 'max_length', truncation: true, max_length: bucket,
                                     });
+                                    const out = await pipeline.model(enc);
+                                    disposeOutputs(out, null);
                                 } catch (_) { /* non-fatal — live call compiles on first use */ }
                             }
                             warmupMs = performance.now() - warmupStart;
@@ -943,11 +1011,10 @@ async function embedText(text) {
     const t0 = performance.now();
     // QUERY path (single-embed is query-only; indexing uses runEmbedBatch).
     // Tokenize the cleaned query and bucket off its EXACT token length on the
-    // small-floor, top-trimmed query ladder (QUERY_SEQ_BUCKETS). Because the
-    // bucket is ≥ the real token count, max_length never truncates — the whole
-    // query is always embedded. Double-tokenization (here + inside pipeline) is
-    // ~µs on a handful of tokens, negligible vs the ~20 ms forward. Fallback to
-    // the char estimate only if the tokenizer accessor ever changes shape.
+    // small-floor, top-trimmed query ladder (QUERY_SEQ_BUCKETS). Tokenize
+    // explicitly and call pipeline.model(enc) because tx.js 4.3.1
+    // FeatureExtractionPipeline._call drops padding/max_length (and Gemma 2's
+    // tokenizer_config sets model_max_length=1e30).
     let bucket;
     try {
         const dims = (await pipeline.tokenizer(text)).input_ids.dims;
@@ -955,25 +1022,37 @@ async function embedText(text) {
     } catch (_) {
         bucket = selectQueryBucket(Math.ceil(text.length / 4.5));
     }
-    // wasm: padding:true on a single text = zero padding (exact length); the
-    // bucket survives only as the truncation safety cap. webgpu: pad to the
-    // warmed bucket shape as always.
-    const output = await pipeline(text, {
-        pooling: POOLING, normalize: true,
-        padding: currentDevice === 'wasm' ? true : 'max_length',
-        truncation: true, max_length: bucket,
-    });
-    // Fail loud on a model/dim misconfig: if the model's real output width is
-    // SMALLER than OUTPUT_DIM, sliceAndRenormalize returns the short vector
-    // unchanged (vec.length <= targetDim), which would silently corrupt the index.
-    const outDim = output.dims[output.dims.length - 1];
-    if (outDim < OUTPUT_DIM) throw new Error('embed: model output dim ' + outDim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
-    const vector = sliceAndRenormalize(output.data, OUTPUT_DIM);
-    // Release the tensor's backing buffer (incl. WebGPU readback) — sliceAndRenormalize
-    // already returned a fresh Float32Array, so the output is detached from the tensor.
-    // See 2026-05-19 bog-down diagnosis: undisposed tensors accumulated ~600-800 MB
-    // between V8 major-GC sweeps and were the iOS sustained-loop killer.
-    if (typeof output.dispose === 'function') output.dispose();
+    // wasm: padding:true on a single text = zero padding (exact length); explicit
+    // max_length still enforces the truncation safety cap on Gemma 2 (1e30).
+    // webgpu: pad to the warmed bucket shape as always.
+    const tokOpts = currentDevice === 'wasm'
+        ? { padding: true, truncation: true, max_length: bucket }
+        : { padding: 'max_length', truncation: true, max_length: bucket };
+    const enc = await pipeline.tokenizer(text, tokOpts);
+    const outputs = await pipeline.model(enc);
+    if (POOLING === 'mean' && outputs.sentence_embedding && outputs.sentence_embedding.dims && outputs.sentence_embedding.dims.length >= 2) {
+        const se = outputs.sentence_embedding;
+        disposeOutputs(outputs, se);
+        const outDim = se.dims[se.dims.length - 1];
+        if (outDim < OUTPUT_DIM) {
+            if (typeof se.dispose === 'function') se.dispose();
+            throw new Error('embed: model output dim ' + outDim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
+        }
+        const raw = new Float32Array(se.data.subarray(0, outDim));
+        if (typeof se.dispose === 'function') se.dispose();
+        const vector = sliceAndRenormalize(raw, OUTPUT_DIM);
+        return { vector, latencyMs: performance.now() - t0 };
+    }
+    const lhs = outputs.last_hidden_state || outputs.logits || outputs.token_embeddings;
+    if (!lhs || !lhs.dims || lhs.dims.length < 3) {
+        disposeOutputs(outputs, null);
+        throw new Error('embed: model output missing last_hidden_state');
+    }
+    const pooled = POOLING === 'mean' ? meanPoolRows(lhs, enc.attention_mask) : clsPoolRows(lhs);
+    l2NormalizeRows(pooled);
+    disposeOutputs(outputs, null);
+    if (pooled.dim < OUTPUT_DIM) throw new Error('embed: model output dim ' + pooled.dim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
+    const vector = sliceAndRenormalize(pooled.data, OUTPUT_DIM);
     return { vector, latencyMs: performance.now() - t0 };
 }
 
@@ -989,7 +1068,7 @@ function tokenizeEmbedBatch(texts, explicitBucket) {
         bucket = selectBucket(maxChars);
     }
     const tokOpts = currentDevice === 'wasm'
-        ? { padding: true, truncation: true }
+        ? { padding: true, truncation: true, max_length: bucket }
         : { padding: 'max_length', truncation: true, max_length: bucket };
     const enc = pipeline.tokenizer(texts, tokOpts);
     if (enc && typeof enc.then === 'function') {
@@ -1049,14 +1128,39 @@ function l2NormalizeRows(pooled) {
 }
 
 function poolEmbedBatch(outputs, enc, t0) {
+    // EmbeddingGemma 2's ONNX graph already computes masked mean-pooling + L2
+    // normalization on-device and emits sentence_embedding [B, 768] (24 KB vs
+    // 12.6 MB for last_hidden_state [8, 512, 768]). Prefer it and dispose
+    // last_hidden_state without reading its GPU buffer back to CPU.
+    if (POOLING === 'mean' && outputs.sentence_embedding && outputs.sentence_embedding.dims && outputs.sentence_embedding.dims.length >= 2) {
+        const se = outputs.sentence_embedding;
+        disposeOutputs(outputs, se);
+        const batch = se.dims[0];
+        const dim = se.dims[se.dims.length - 1];
+        if (dim < OUTPUT_DIM) {
+            if (typeof se.dispose === 'function') se.dispose();
+            throw new Error('embedBatch: model output dim ' + dim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
+        }
+        const vectors = [];
+        for (let i = 0; i < batch; i++) {
+            const row = new Float32Array(se.data.subarray(i * dim, (i + 1) * dim));
+            vectors.push(sliceAndRenormalize(row, OUTPUT_DIM));
+        }
+        if (typeof se.dispose === 'function') se.dispose();
+        return { vectors: vectors, latencyMs: performance.now() - t0 };
+    }
     const lhs = outputs.last_hidden_state || outputs.logits || outputs.token_embeddings;
     if (!lhs || !lhs.dims || lhs.dims.length < 3) {
+        disposeOutputs(outputs, null);
         throw new Error('embedBatch: model output missing last_hidden_state');
     }
     const pooled = POOLING === 'mean' ? meanPoolRows(lhs, enc.attention_mask) : clsPoolRows(lhs);
     l2NormalizeRows(pooled);
-    if (pooled.dim < OUTPUT_DIM) throw new Error('embedBatch: model output dim ' + pooled.dim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
-    if (typeof lhs.dispose === 'function') lhs.dispose();
+    if (pooled.dim < OUTPUT_DIM) {
+        disposeOutputs(outputs, null);
+        throw new Error('embedBatch: model output dim ' + pooled.dim + ' < OUTPUT_DIM ' + OUTPUT_DIM + ' - model/dim misconfig');
+    }
+    disposeOutputs(outputs, null);
     const vectors = [];
     for (let i = 0; i < pooled.batch; i++) {
         const row = pooled.data.subarray(i * pooled.dim, (i + 1) * pooled.dim);
@@ -1078,7 +1182,25 @@ function withTokenizer(fn) {
 }
 function runEmbedBatch(texts, bucket) {
     const t0 = performance.now();
-    const prepared = withTokenizer(function () { return tokenizeEmbedBatch(texts, bucket); });
+    let effectiveBucket = bucket;
+    if (!effectiveBucket || !SEQ_BUCKETS.includes(effectiveBucket)) {
+        const maxChars = texts.reduce(function (m, t) { return Math.max(m, t.length); }, 0);
+        effectiveBucket = selectBucket(maxChars);
+    }
+    if (currentDevice !== 'wasm' && MAX_WEBGPU_BATCH_TOKENS && texts.length * effectiveBucket > MAX_WEBGPU_BATCH_TOKENS) {
+        const maxBatch = Math.max(1, Math.floor(MAX_WEBGPU_BATCH_TOKENS / effectiveBucket));
+        if (texts.length > maxBatch) {
+            return (async function () {
+                const vectors = [];
+                for (let off = 0; off < texts.length; off += maxBatch) {
+                    const sub = await runEmbedBatch(texts.slice(off, off + maxBatch), effectiveBucket);
+                    for (const v of sub.vectors) vectors.push(v);
+                }
+                return { vectors: vectors, latencyMs: performance.now() - t0 };
+            })();
+        }
+    }
+    const prepared = withTokenizer(function () { return tokenizeEmbedBatch(texts, effectiveBucket); });
     let releaseGpu = function () {};
     const gpuDone = new Promise(function (r) { releaseGpu = r; });
     const start = embedBatchTail.then(
@@ -1373,15 +1495,14 @@ async function profileRuntime(batchSizes, seqBuckets, reps) {
     for (const bs of batchSizes) {
         for (const bucket of seqBuckets) {
             const texts = Array(bs).fill(makeProfileText(bucket));
-            const opts = {
-                pooling: POOLING, normalize: true,
-                padding: 'max_length', truncation: true, max_length: bucket,
-            };
             const tokOpts = { padding: 'max_length', truncation: true, max_length: bucket };
-            // Warm THIS exact (bs,bucket) shape once. load() already warms the
-            // matrix, but a profile cell the warmup list missed would otherwise
-            // fold a one-time WGSL compile into rep 0 and skew the p50.
-            try { await pipeline(texts, opts); } catch (_) { /* compiled on first real use below */ }
+            // Warm THIS exact (bs,bucket) shape once via explicit tokenizer+model
+            // (FeatureExtractionPipeline._call drops max_length).
+            try {
+                const wEnc = await tokenizer(texts, tokOpts);
+                const wOut = await model(wEnc);
+                disposeOutputs(wOut, null);
+            } catch (_) { /* compiled on first real use below */ }
             const tokenize = [], forward = [], post = [], pipe = [];
             for (let r = 0; r < reps; r++) {
                 const a = performance.now();
@@ -1393,15 +1514,17 @@ async function profileRuntime(batchSizes, seqBuckets, reps) {
                 // tensor, touching .data is what actually pays the readback —
                 // the sync stall the "per-inference serialization" hypothesis
                 // points at. Measured separately from forward on purpose.
-                const lhs = out.last_hidden_state || out.logits
+                const lhs = (POOLING === 'mean' && out.sentence_embedding)
+                    || out.last_hidden_state || out.logits
                     || out.token_embeddings || out.sentence_embedding;
                 const len = lhs && lhs.data ? lhs.data.length : 0;
                 const d = performance.now();
                 void len;
-                // Production pipeline() total on identical inputs — the
-                // decomposition sanity check (tokenize+forward+post ≈ pipe).
+                // Production explicit tokenizer→model→poolEmbedBatch total on identical inputs.
                 const e = performance.now();
-                await pipeline(texts, opts);
+                const pEnc = await tokenizer(texts, tokOpts);
+                const pOut = await model(pEnc);
+                poolEmbedBatch(pOut, pEnc, e);
                 const f = performance.now();
                 tokenize.push(b - a);
                 forward.push(c - b);

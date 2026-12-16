@@ -437,6 +437,42 @@ describe('getQueryBound', () => {
         expect(low).toBeGreaterThan(0);
         expect(high).toBeCloseTo(low * 10, 8); // term only exists in tags
     });
+
+    it('excludes derived glue-joined and camelCase tokens from getQueryBound (derived:false contract)', () => {
+        // Corpus contains both the separate words AND a rare glued/camelCase doc.
+        // Without derived:false, getQueryBound("multi-word") adds UB("multiword")
+        // on top of UB("multi") + UB("word"), inflating the denominator and squashing
+        // exact matches on "multi" + "word".
+        const idx = fitBM([
+            makeChunk('a', 'Alpha', 'multi word search query'),
+            makeChunk('b', 'Beta', 'rare multiword compound token'),
+            makeChunk('c', 'Gamma', 'memgraph database engine'),
+            makeChunk('d', 'Delta', 'mem cache and graph theory'),
+        ]);
+        expect(idx.getQueryBound('multi-word')).toBeCloseTo(idx.getQueryBound('multi word'), 8);
+        expect(idx.getQueryBound('MemGraph')).toBeCloseTo(idx.getQueryBound('memgraph'), 8);
+    });
+
+    it('excludes derived compound/camelCase tokens from coverage denominator and exposes matchedTermMask', () => {
+        const idx = fitBM([
+            makeChunk('a', 'Alpha', 'multi word search'),
+            makeChunk('b', 'Beta', 'multiword only'),
+            makeChunk('c', 'Gamma', 'webhook handler'),
+            makeChunk('d', 'Delta', 'retry backoff'),
+        ]);
+        // Doc 'a' matches both canonical terms ("multi", "word") → full coverage 1.0,
+        // NOT 2/3 because "multiword" exists in doc 'b'.
+        const compound = idx.getScoresWithCoverage('multi-word');
+        expect(compound.coverage[0]).toBeCloseTo(1.0, 10);
+
+        // Distinct-term bitmasks allow downstream note-level cross-chunk OR aggregation.
+        const scattered = idx.getScoresWithCoverage('webhook retry');
+        expect(scattered.totalTerms).toBe(2);
+        expect(scattered.matchedTermMask[2]).not.toBe(0);
+        expect(scattered.matchedTermMask[3]).not.toBe(0);
+        expect(scattered.matchedTermMask[2] & scattered.matchedTermMask[3]).toBe(0);
+        expect((scattered.matchedTermMask[2] | scattered.matchedTermMask[3])).toBe(0b11);
+    });
 });
 
 // Locks the soft-AND coverage signal: per doc, the fraction of DISTINCT query

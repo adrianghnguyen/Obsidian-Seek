@@ -7,7 +7,13 @@
 // top (and, via seek:insert-link, whether a link targets [[Note]] or [[Note#Section]]).
 
 import { describe, it, expect } from 'vitest';
-import { titleNavCoverage } from './search-modal';
+import {
+    titleNavCoverage,
+    shouldUseTitleNav,
+    resolveModalSnippet,
+    resolveChunkTargetLine,
+} from './search-modal';
+import { buildPassageTerms } from '../render/passage';
 import type { ScoredChunk } from '../types/types';
 
 // Only ranking_signals.title_boost is read; the rest is scaffolding.
@@ -48,5 +54,96 @@ describe('titleNavCoverage', () => {
     it('reports no coverage for a chunk whose title did not match', () => {
         // titleMatchBoost gates on FULL query coverage, so a partial match stores 0.
         expect(titleNavCoverage(chunk(0), 0.5)).toBe(0);
+    });
+});
+
+describe('shouldUseTitleNav — multi-word section hits jump to matched section instead of top', () => {
+    function makeResult(overrides: Partial<ScoredChunk>): ScoredChunk {
+        return {
+            chunk_id: 'c1',
+            title: 'Spreedly Billing',
+            note_path: 'Spreedly/Spreedly Billing.md',
+            content: 'Intro text',
+            heading_path: [],
+            metadata: { tags: [], aliases: [], created: null, modified: null, properties: {} },
+            start_line: 1,
+            end_line: 10,
+            score: 1.0,
+            ranking_signals: {
+                dense: 0.8,
+                bm25: 0.3,
+                hybrid: 0.72,
+                recency: 0,
+                title_boost: 0.5,
+                denseRaw: 0.6,
+            },
+            ...overrides,
+        };
+    }
+
+    it('keeps title-nav scroll-to-top for single-word or root-chunk title matches', () => {
+        expect(shouldUseTitleNav(makeResult({ heading_path: ['Details'], content: 'spreedly details' }), 0.5, 'spreedly')).toBe(true);
+        expect(shouldUseTitleNav(makeResult({ heading_path: [], content: 'spreedly billing overview' }), 0.5, 'spreedly billing')).toBe(true);
+    });
+
+    it('disables title-nav scroll-to-top when a multi-word query hits a deeper section body', () => {
+        const deep = makeResult({
+            heading_path: ['Reconciliation'],
+            start_line: 45,
+            end_line: 80,
+            content: 'Reconciling spreedly billing discrepancies with Orb invoices.',
+            ranking_signals: { dense: 0.85, bm25: 0.4, hybrid: 0.78, recency: 0, title_boost: 0.5, denseRaw: 0.7 },
+        });
+        expect(shouldUseTitleNav(deep, 0.5, 'spreedly billing')).toBe(false);
+    });
+});
+
+describe('resolveModalSnippet — reuses real-IDF r.snippet or recomputes with live IDF', () => {
+    const content =
+        'Spreedly notes and spreedly architecture overview for the team.\n' +
+        'Webhook reconciliation failed due to idempotency key mismatch.';
+
+    it('reuses precomputed r.snippet when not expanded and exactTextSearch is false', () => {
+        const res = resolveModalSnippet(
+            { content, snippet: 'precomputed IDF snippet' },
+            'spreedly idempotency',
+            false,
+            200,
+            200,
+            () => 0,
+        );
+        expect(res).toBe('precomputed IDF snippet');
+    });
+
+    it('uses live IDF when recomputing (e.g. expanded snippet) so rare terms beat common vault terms', () => {
+        const idfOf = (t: string): number => (t === 'idempotency' ? 0.005 : 0.8);
+        const res = resolveModalSnippet(
+            { content, snippet: 'short' },
+            'spreedly idempotency',
+            false,
+            80,
+            200,
+            idfOf,
+        );
+        expect(res).toContain('idempotency');
+    });
+});
+
+describe('resolveChunkTargetLine — refines open scroll target to winning passage line inside chunk', () => {
+    it('returns the 0-based line of the winning passage within [start_line-1, end_line]', () => {
+        const fileContent = [
+            '---',
+            'title: Billing',
+            '---',
+            '# Billing',
+            'Line 5 filler',
+            'Line 6 filler',
+            'Line 7 filler',
+            'Line 8: Webhook reconciliation retries with exponential backoff.',
+            'Line 9 trailing',
+        ].join('\n');
+        const terms = buildPassageTerms('webhook backoff', () => 0);
+        expect(resolveChunkTargetLine(fileContent, 4, 9, terms)).toBe(7); // 0-based index of Line 8
+        expect(resolveChunkTargetLine(fileContent, 4, 9, buildPassageTerms('absent', () => 0))).toBe(3); // falls back to start_line - 1
     });
 });

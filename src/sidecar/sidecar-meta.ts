@@ -17,6 +17,7 @@ export interface SidecarMeta {
     revision: string | null; // pinned model commit sha (or null = track main) — F10 gate
     chunkerVersion: number; // CHUNKER_VERSION at write time
     dim: number; // embedding dimension (384)
+    promptVersion?: number; // prompt-template version (model-registry.ts); omitted = 1
     deviceId: string;
     lastFullReindex: string | null; // ISO timestamp, informational
     // Corpus dense-cosine background (dense-stats.ts), so a hydrate-only device
@@ -43,6 +44,7 @@ export interface MetaExpectation {
     revision: string | null;
     chunkerVersion: number;
     dim: number;
+    promptVersion?: number;
 }
 
 export async function readDeviceMeta(adapter: DataAdapter, indexDir: string, deviceId: string): Promise<SidecarMeta | null> {
@@ -69,6 +71,9 @@ export async function readDeviceMeta(adapter: DataAdapter, indexDir: string, dev
         // seqFloor is only trusted as a non-negative finite number; a torn or
         // hand-edited value degrades to "no floor recorded", never to NaN math.
         m.seqFloor = typeof m.seqFloor === 'number' && Number.isFinite(m.seqFloor) && m.seqFloor > 0 ? Math.floor(m.seqFloor) : undefined;
+        m.promptVersion = typeof m.promptVersion === 'number' && Number.isFinite(m.promptVersion) && m.promptVersion >= 1
+            ? Math.floor(m.promptVersion)
+            : undefined;
         return m;
     } catch {
         return null;
@@ -122,7 +127,8 @@ export function metaAccepts(meta: SidecarMeta | null, expect: MetaExpectation): 
         meta.modelId === expect.modelId &&
         meta.revision === expect.revision &&
         chunkerSidecarCompatible(meta.chunkerVersion, expect.chunkerVersion) &&
-        meta.dim === expect.dim
+        meta.dim === expect.dim &&
+        (meta.promptVersion ?? 1) === (expect.promptVersion ?? 1)
     );
 }
 
@@ -134,7 +140,13 @@ export function metaAccepts(meta: SidecarMeta | null, expect: MetaExpectation): 
 // reproducible chunk_ids + comparable vectors, so the sidecar hydrates across them
 // (see identity.ts for the full rationale).
 export function expectationFor(id: IndexIdentity = pluginIdentity()): MetaExpectation {
-    return { modelId: id.modelId, revision: id.revision, chunkerVersion: id.chunkerVersion, dim: id.dim };
+    return {
+        modelId: id.modelId,
+        revision: id.revision,
+        chunkerVersion: id.chunkerVersion,
+        dim: id.dim,
+        promptVersion: id.promptVersion ?? 1,
+    };
 }
 
 // Epoch (ms) of a producer's last full reindex. Null / absent / unparseable

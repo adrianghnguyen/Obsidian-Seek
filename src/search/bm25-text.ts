@@ -197,14 +197,14 @@ export function keepStopwordsProcessTerm(term: string): string {
 
 export function distinctQueryTerms(query: string): Set<string> {
     const out = new Set<string>();
-    for (const raw of seekTokenize(query)) {
+    for (const raw of seekTokenize(query, { derived: false })) {
         const t = processTerm(raw);
         if (t) out.add(t);
     }
     if (out.size > 0) return out;
     // All-stopword fallback (S2): keep the literal terms so the coverage
     // denominator matches what the fallback search actually queries.
-    for (const raw of seekTokenize(query)) {
+    for (const raw of seekTokenize(query, { derived: false })) {
         out.add(keepStopwordsProcessTerm(raw));
     }
     return out;
@@ -263,6 +263,7 @@ export function extractHeadingsText(chunk: ChunkMeta): string {
 export const MACHINERY_KEYS = new Set([
     'icon', 'coordinates', 'cssclasses', 'cssclass', 'protected',
     'version', 'completed', 'completeddate', 'position', 'banner', 'banner_y',
+    'alias-helper-key', 'linter-yaml-title-alias', 'work-log', 'cover', 'localcover',
 ]);
 
 // Keys excluded from the searchable-properties field = machinery (above) PLUS
@@ -315,7 +316,7 @@ export function extractPropertiesText(chunk: ChunkMeta): string {
         const items = Array.isArray(raw) ? raw : [raw];
         for (const item of items) {
             const v = toDisplayForm(String(item).replace(/^["']|["']$/g, ''));
-            if (!v || PROPERTY_DATE_RE.test(v) || PROPERTY_NUM_RE.test(v)) continue;
+            if (!v || /^null$/i.test(v) || PROPERTY_DATE_RE.test(v) || PROPERTY_NUM_RE.test(v)) continue;
             vals.push(v);
         }
     }

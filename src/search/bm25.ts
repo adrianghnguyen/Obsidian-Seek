@@ -509,7 +509,10 @@ export class MultiFieldBM25 {
         // against the exempt index instead of riding the empirical-/max path.
         const allStopword = isAllStopwordQuery(query);
         let perTermSum = 0;
-        for (const raw of seekTokenize(query)) {
+        // Canonical stream only (derived:false, tokenize.ts:195-208): additive
+        // glue-joined and camelCase recall forms are numerator-only affordances
+        // and must not inflate the bound (fusion clips at 1).
+        for (const raw of seekTokenize(query, { derived: false })) {
             const term = allStopword ? keepStopwordsProcessTerm(raw) : processTerm(raw);
             if (!term) continue;
             const ub = this.termUpperBound(term, fieldBoosts, allStopword);
@@ -583,8 +586,24 @@ export class MultiFieldBM25 {
     // getQueryBound; if the internals are missing we fall back to the
     // unfiltered count — the pre-fix behavior, which only ever UNDER-credits
     // coverage, never inflates it.
+    // Distinct canonical processed query terms (derived:false, mirroring
+    // getQueryBound above) so glue-joined/camelCase recall helpers never
+    // inflate the coverage denominator or term bitmask slots.
+    private canonicalQueryTerms(query: string): Set<string> {
+        const out = new Set<string>();
+        for (const raw of seekTokenize(query, { derived: false })) {
+            const t = processTerm(raw);
+            if (t) out.add(t);
+        }
+        if (out.size > 0) return out;
+        for (const raw of seekTokenize(query, { derived: false })) {
+            out.add(keepStopwordsProcessTerm(raw));
+        }
+        return out;
+    }
+
     private indexedQueryTerms(query: string): Set<string> {
-        const all = distinctQueryTerms(query);
+        const all = this.canonicalQueryTerms(query);
         const mini = this.mini as unknown as {
             _index?: { get(term: string): unknown };
         } | null;
@@ -605,22 +624,31 @@ export class MultiFieldBM25 {
     // (SeekSettings.bm25Coverage; see search.ts). Single-term queries get weight 1
     // for every match (a no-op), so the gate is implicit. Non-matching docs stay 0
     // in both arrays. One MiniSearch pass feeds both (getScores delegates here).
-    // Also returns `bound` — getQueryBound() for this query+boosts — so the one
-    // MiniSearch pass hands fusion everything it needs to normalize the channel.
+    // Also returns `bound` — getQueryBound() for this query+boosts — plus
+    // `matchedTermMask` (per-chunk bitmask of matched distinct query terms) and
+    // `totalTerms` so downstream note-level dedup can detect complementary
+    // cross-chunk term coverage without re-running MiniSearch.
     getScoresWithCoverage(
         query: string,
         opts?: SearchOverrides,
-    ): { scores: Float64Array; coverage: Float64Array; bound: number } {
+    ): { scores: Float64Array; coverage: Float64Array; bound: number; matchedTermMask: Uint32Array; totalTerms: number } {
         const scores = new Float64Array(this.chunkCount);
         const coverage = new Float64Array(this.chunkCount);
-        if (!this.mini || !query.trim()) return { scores, coverage, bound: 0 };
+        const matchedTermMask = new Uint32Array(this.chunkCount);
+        if (!this.mini || !query.trim()) return { scores, coverage, bound: 0, matchedTermMask, totalTerms: 0 };
         const bound = this.getQueryBound(query, opts?.boosts);
 
-        // Distinct INDEXED query terms = coverage denominator (see
-        // indexedQueryTerms for why OOV terms are excluded). >1 ⇒ a genuine
-        // multi-term query where partial matches should be discounted; ≤1 ⇒ every
-        // match covers the whole matchable query, so weight is a flat 1 (no-op).
-        const totalTerms = this.indexedQueryTerms(query).size;
+        // Distinct INDEXED canonical query terms = coverage denominator (see
+        // indexedQueryTerms for why OOV and derived recall terms are excluded).
+        // >1 ⇒ a genuine multi-term query where partial matches should be
+        // discounted; ≤1 ⇒ every match covers the whole matchable query (flat 1).
+        const indexedTerms = this.indexedQueryTerms(query);
+        const totalTerms = indexedTerms.size;
+        const termBit = new Map<string, number>();
+        let nextBit = 0;
+        for (const t of indexedTerms) {
+            if (nextBit < 31) termBit.set(t, 1 << nextBit++);
+        }
 
         // ---- synonym expansion plumbing (per-call; dictionary from synonyms.ts)
         // Native MiniSearch path: a query-time processTerm may return an
@@ -731,18 +759,38 @@ export class MultiFieldBM25 {
             // of the same double-count; coverage still maps mates → source.)
             const nativeQ = r.queryTerms.length || 1;
             scores[idx] = r.score / nativeQ;
+            let mask = 0;
             if (m2s) {
                 // Synonym mates map back to their source term so a matched mate
                 // fills its source's coverage slot, not a fresh one (review fix #1).
                 const srcs = new Set<string>();
-                for (const qt of r.queryTerms) srcs.add(m2s.get(qt) ?? qt);
+                for (const qt of r.queryTerms) {
+                    const src = m2s.get(qt) ?? qt;
+                    srcs.add(src);
+                    let bit = termBit.get(src);
+                    if (bit === undefined && nextBit < 31) {
+                        bit = 1 << nextBit++;
+                        termBit.set(src, bit);
+                    }
+                    if (bit !== undefined) mask |= bit;
+                }
                 coverage[idx] = totalTerms > 1 ? Math.min(1, srcs.size / totalTerms) : 1;
             } else {
-                const matched = new Set(r.queryTerms).size;
-                coverage[idx] = totalTerms > 1 ? Math.min(1, matched / totalTerms) : 1;
+                const matched = new Set<string>();
+                for (const qt of r.queryTerms) {
+                    matched.add(qt);
+                    let bit = termBit.get(qt);
+                    if (bit === undefined && nextBit < 31) {
+                        bit = 1 << nextBit++;
+                        termBit.set(qt, bit);
+                    }
+                    if (bit !== undefined) mask |= bit;
+                }
+                coverage[idx] = totalTerms > 1 ? Math.min(1, matched.size / totalTerms) : 1;
             }
+            matchedTermMask[idx] = mask;
         }
-        return { scores, coverage, bound };
+        return { scores, coverage, bound, matchedTermMask, totalTerms };
     }
 
     // ── Incremental maintenance (Seek scaling A1) ────────────────────────────

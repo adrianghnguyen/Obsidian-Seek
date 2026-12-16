@@ -35,7 +35,9 @@ import {
 
 // localStorage namespace for the warmup-skip fingerprint. Bumping the prefix
 // to "v2" (etc.) is a fast cache-wipe if the schema ever breaks.
-const WARMUP_FP_KEY = 'seek:warmup-fingerprint:v1';
+// v2: warmup now tokenizes explicitly to real SEQ_BUCKETS (tx.js pipeline._call
+// dropped max_length before) and respects maxWebgpuBatchTokens.
+const WARMUP_FP_KEY = 'seek:warmup-fingerprint:v2';
 
 // Fingerprint composition. Any change invalidates the stored fingerprint and
 // forces a one-time re-warmup that re-writes the new value. The pieces:
@@ -296,9 +298,10 @@ export class LocalEmbedder {
         // is hot for this exact grid). On any mismatch (model swap, dtype
         // flip, transformers version bump, grid change, cleared storage)
         // the iframe pays the warmup once and we re-write the fingerprint.
-        const effectiveModelId = modelIdOverride ?? MODEL_ID;
-        // undefined = caller didn't specify → use the active pin; explicit null = track main.
-        const effectiveRevision = revision !== undefined ? revision : MODEL_REVISION;
+        const liveSpec = currentModelSpec();
+        const effectiveModelId = modelIdOverride ?? liveSpec.repo;
+        // undefined = caller didn't specify → use the live spec pin; explicit null = track main.
+        const effectiveRevision = revision !== undefined ? revision : liveSpec.revision;
         const expectedFp = warmupFingerprint(effectiveModelId, dtype, effectiveRevision);
         const skipWarmup = readWarmupFingerprint() === expectedFp;
 
@@ -446,6 +449,16 @@ export class LocalEmbedder {
         if (getWorkerEmbedRoute() && !this.workerRouteDisabled) {
             try {
                 throwIfAborted();
+                // Ensure the iframe host is initialized before dispatching to its
+                // nested worker; avoids a cold-start 'iframe not initialized' race
+                // that would otherwise sticky-disable the worker route for the session.
+                if (!this._loaded) {
+                    const initEntry = await this.init();
+                    if (!initEntry.iframeReady) {
+                        throw new Error(`iframe init failed: ${initEntry.error ?? 'unknown'}`);
+                    }
+                    throwIfAborted();
+                }
                 const w = await this.runner.workerEmbed(modelText, signal);
                 throwIfAborted();
                 if (w.vector.every(Number.isFinite)) {
@@ -599,13 +612,24 @@ export class LocalEmbedder {
         return this.runner.tokenCounts(texts.map(t => formatDocumentText(t)));
     }
 
+    // Raw/unprefixed token counts (no documentPrefix prepended). Used for
+    // sub-fragment sizing (small-note collapse, atom/line/table-header packing)
+    // so documentPrefix tokens aren't multi-charged on every paragraph/line.
+    async tokenCountsRaw(texts: string[]): Promise<number[]> {
+        if (!this._loaded && !this._tokenizerLoaded) throw new Error('Neither model nor tokenizer loaded.');
+        return this.runner.tokenCounts(texts);
+    }
+
     // Tokenizer-only load for the sidecar hydrate's chunk-id reproduction. A
     // full model load already includes the tokenizer, so this no-ops when
     // _loaded. Otherwise it pulls just the vocab/merges (a few MB) — the
     // hydrate can then reproduce token-budget splits without the ~250 MB model
     // it exists to avoid on mobile. Cheap and idempotent.
     private _tokenizerLoaded = false;
-    async ensureTokenizer(modelId: string = MODEL_ID, revision: string | null = MODEL_REVISION): Promise<void> {
+    async ensureTokenizer(
+        modelId: string = currentModelSpec().repo,
+        revision: string | null = currentModelSpec().revision,
+    ): Promise<void> {
         if (this._loaded || this._tokenizerLoaded) return;
         const init = await this.init();
         if (!init.iframeReady) throw new Error(init.error ?? 'iframe init failed');

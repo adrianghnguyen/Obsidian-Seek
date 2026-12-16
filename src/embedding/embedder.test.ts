@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { LocalEmbedder } from './embedder';
+import { bindLiveModel, EMBEDDINGGEMMA_2, ML97_GBQ4 } from './model-registry';
+import type { SeekSettings } from '../types/types';
 
 // A counting stand-in for IframeRunner.embed — returns a distinct vector per
 // text so we can assert reference identity on a cache hit, and counts how many
@@ -545,6 +547,116 @@ describe('query-embed LRU cache', () => {
             const cache = (e as unknown as { queryEmbedCache: Map<string, Float32Array> }).queryEmbedCache;
             expect(cache.has('worker query')).toBe(false);
             // Abort is not a worker failure — the route stays enabled.
+            expect((e as unknown as { workerRouteDisabled: boolean }).workerRouteDisabled).toBe(false);
+        } finally {
+            (window as unknown as { localStorage?: unknown }).localStorage = prev;
+        }
+    });
+});
+
+describe('EmbeddingGemma 2 tokenCountsRaw, live-spec defaults, and worker init race', () => {
+    it('tokenCountsRaw forwards raw texts without documentPrefix while tokenCounts applies formatDocumentText', async () => {
+        const seen: string[][] = [];
+        try {
+            bindLiveModel({ embeddingModelKey: EMBEDDINGGEMMA_2.key } as SeekSettings);
+            const e = new LocalEmbedder();
+            (e as unknown as { runner: unknown }).runner = {
+                tokenCounts: async (texts: string[]) => {
+                    seen.push(texts);
+                    return texts.map(t => t.length);
+                },
+            };
+            (e as unknown as { _tokenizerLoaded: boolean })._tokenizerLoaded = true;
+
+            await e.tokenCountsRaw(['plain atom', 'second line']);
+            await e.tokenCounts(['plain doc', 'title: Custom | text: already formatted']);
+
+            expect(seen[0]).toEqual(['plain atom', 'second line']);
+            expect(seen[1]).toEqual([
+                'title: none | text: plain doc',
+                'title: Custom | text: already formatted',
+            ]);
+        } finally {
+            bindLiveModel({ embeddingModelKey: ML97_GBQ4.key } as SeekSettings);
+        }
+    });
+
+    it('ensureTokenizer() and load() default to currentModelSpec() instead of static Granite', async () => {
+        const loadedTok: Array<{ modelId: string; revision: string | null | undefined }> = [];
+        const loadedModel: Array<{ modelId: string; revision: string | null | undefined }> = [];
+        try {
+            bindLiveModel({ embeddingModelKey: EMBEDDINGGEMMA_2.key } as SeekSettings);
+            const e = new LocalEmbedder();
+            (e as unknown as { runner: unknown }).runner = {
+                init: async () => ({
+                    buildTimestamp: 't', cdnUrl: 'c', transformersVersion: '4.3.1',
+                    ready: true, error: null, initMs: 1,
+                }),
+                loadTokenizer: async (modelId: string, revision?: string | null) => {
+                    loadedTok.push({ modelId, revision });
+                    return { ok: true, cached: false };
+                },
+                load: async (modelId: string, _req: string, _dt: string, _skip: boolean, revision?: string | null) => {
+                    loadedModel.push({ modelId, revision });
+                    return {
+                        device: 'wasm', dtype: 'q4', coldStartMs: 1,
+                        warmupMs: null, warmupSkipped: false,
+                        webgpuAttempted: false, webgpuError: null, glue: null,
+                    };
+                },
+            };
+
+            await e.ensureTokenizer();
+            expect(loadedTok).toEqual([{ modelId: EMBEDDINGGEMMA_2.repo, revision: EMBEDDINGGEMMA_2.revision }]);
+
+            await e.load('wasm', 'q4');
+            expect(loadedModel).toEqual([{ modelId: EMBEDDINGGEMMA_2.repo, revision: EMBEDDINGGEMMA_2.revision }]);
+        } finally {
+            bindLiveModel({ embeddingModelKey: ML97_GBQ4.key } as SeekSettings);
+        }
+    });
+
+    it('embed() on worker route awaits init() before calling workerEmbed (no cold-start race)', async () => {
+        const prev = (window as unknown as { localStorage?: unknown }).localStorage;
+        const store: Record<string, string> = { 'seek-worker-embed-route': '1' };
+        (window as unknown as { localStorage: unknown }).localStorage = {
+            getItem: (k: string) => (k in store ? store[k] : null),
+            setItem: (k: string, v: string) => { store[k] = String(v); },
+            removeItem: (k: string) => { delete store[k]; },
+            clear: () => { for (const k of Object.keys(store)) delete store[k]; },
+        };
+        try {
+            const e = new LocalEmbedder();
+            let live = false;
+            let initCalls = 0;
+            let workerCalls = 0;
+            let releaseInit!: () => void;
+            const gate = new Promise<void>((res) => { releaseInit = res; });
+            (e as unknown as { runner: unknown }).runner = {
+                init: async () => {
+                    initCalls++;
+                    await gate;
+                    live = true;
+                    return {
+                        buildTimestamp: 't', cdnUrl: 'c', transformersVersion: '4.3.1',
+                        ready: true, error: null, initMs: 1,
+                    };
+                },
+                workerEmbed: async (_text: string) => {
+                    if (!live) throw new Error('iframe not initialized');
+                    workerCalls++;
+                    return { vector: new Float32Array([1, 0, 0, 0]), latencyMs: 2 };
+                },
+                embed: async () => { throw new Error('iframe fallback must not run'); },
+            };
+
+            const initP = e.init();
+            const embedP = e.embed('cold start query');
+            releaseInit();
+            const [res] = await Promise.all([embedP, initP]);
+            expect(initCalls).toBe(1);
+            expect(workerCalls).toBe(1);
+            expect(res.embedRoute).toBe('worker');
             expect((e as unknown as { workerRouteDisabled: boolean }).workerRouteDisabled).toBe(false);
         } finally {
             (window as unknown as { localStorage?: unknown }).localStorage = prev;

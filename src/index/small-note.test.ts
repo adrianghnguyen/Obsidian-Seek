@@ -14,6 +14,7 @@ import {
     collapseSmallNotes, collapsedBody, packChunks, SMALL_NOTE_TOKENS, SMALL_NOTE_MAX_CHARS,
 } from './small-note';
 import type { BaseView } from '../types/types';
+import { EMBEDDINGGEMMA_2 } from '../embedding/model-registry';
 
 const chunker = new MarkdownChunker();
 
@@ -160,5 +161,20 @@ describe('small-note collapse: contracts', () => {
         await batcher.flush();
         expect(batched.chunks.map(c => c.chunk_id)).toEqual(direct.chunks.map(c => c.chunk_id));
         expect(batcher.getRpcCount()).toBeGreaterThan(0);
+    });
+
+    it('packChunks with EmbeddingGemma 2 counts raw body for collapse and formatted prompt for budget', async () => {
+        const seen: string[] = [];
+        const spyCount: CountTokens = async ts => {
+            seen.push(...ts);
+            return fakeCount(ts);
+        };
+        const r = await packChunks(chunker.chunkContent(THREE, PATH), spyCount, EMBEDDINGGEMMA_2);
+        expect(r.chunks).toHaveLength(1);
+        // First call is collapseSmallNotes on raw collapsed body (no 'title: ' prefix)
+        expect(seen[0].startsWith('title: ')).toBe(false);
+        // Second call is enforceTokenBudget on formatted Gemma 2 embedInput
+        expect(seen[1].startsWith('title: Standup | text: ')).toBe(true);
+        expect(r.counts[0]).toBe((await fakeCount([embedInput(r.chunks[0], EMBEDDINGGEMMA_2)]))[0]);
     });
 });

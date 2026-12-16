@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { segmentSentences, buildPassageTerms, bestPassage, passageWindow, markPattern } from './passage';
+import { segmentSentences, buildPassageTerms, bestPassage, bestPassageLine, passageWindow, markPattern } from './passage';
 
 // Uniform IDF — tests that don't exercise weighting use this.
 const flatIdf = (): number => 0;
@@ -170,6 +170,65 @@ describe('passageWindow', () => {
         const hit = text.indexOf('quantization');
         expect(start).toBe(hit - 40);
         expect(end - start).toBeLessThanOrEqual(200);
+    });
+
+    it('includes modest left context (~40 chars) from the adjacent preceding line for nested bullets/headings', () => {
+        const text = [
+            'Unrelated opening paragraph far above.',
+            '',
+            '- Webhook retries:',
+            '  - Exponential backoff up to 5 attempts.',
+        ].join('\n');
+        const terms = buildPassageTerms('backoff', flatIdf);
+        const { start, end } = passageWindow(text, terms, 200);
+        const slice = text.slice(start, end);
+        expect(slice).toContain('Webhook retries');
+        expect(slice).toContain('Exponential backoff');
+    });
+});
+
+describe('bestPassage — multi-line sliding windows & bestPassageLine', () => {
+    it('scores adjacent parent + child bullet lines together for multi-word co-occurrence', () => {
+        const text = [
+            '- Overview of webhook logging and webhook metrics in production.',
+            '- General status notes about quarterly planning.',
+            '- Webhook retries:',
+            '  - Exponential backoff up to 5 attempts before dead-lettering.',
+        ].join('\n');
+        const terms = buildPassageTerms('webhook backoff', flatIdf);
+        const best = bestPassage(text, terms);
+        expect(best).not.toBeNull();
+        const span = text.slice(best!.start, best!.end);
+        expect(span).toContain('Webhook retries');
+        expect(span).toContain('Exponential backoff');
+    });
+
+    it('scores a 3-line window when query terms sit on lines i and i+2 across a short middle line', () => {
+        const text = [
+            'Intro mentions caching once early.',
+            'Other unrelated note text here.',
+            '- Caching layer:',
+            '  - TTL defaults to 5m',
+            '  - Eviction uses LRU policy',
+        ].join('\n');
+        const terms = buildPassageTerms('caching eviction', flatIdf);
+        const best = bestPassage(text, terms);
+        expect(best).not.toBeNull();
+        const span = text.slice(best!.start, best!.end);
+        expect(span).toContain('Caching layer');
+        expect(span).toContain('Eviction');
+    });
+
+    it('bestPassageLine returns the 0-based line index of the winning passage', () => {
+        const text = [
+            'First line filler',
+            'Second line filler',
+            '- Webhook retries:',
+            '  - Exponential backoff up to 5 attempts.',
+        ].join('\n');
+        const terms = buildPassageTerms('webhook backoff', flatIdf);
+        expect(bestPassageLine(text, terms)).toBe(2);
+        expect(bestPassageLine(text, buildPassageTerms('nonexistent', flatIdf))).toBeNull();
     });
 });
 

@@ -49,6 +49,13 @@ export function resolveFleetRole(input: ResolveFleetRoleInput): ResolvedSidecarR
     const ownEpoch = fullReindexEpoch(input.ownMeta);
     const peerMax = matching.reduce((m, p) => Math.max(m, fullReindexEpoch(p.meta)), -Infinity);
     if (matching.length > 0 && ownEpoch > peerMax) return 'producer';
+    // When every peer is stale (e.g. right after a promptVersion/model upgrade),
+    // keep the existing lead desktop (newest full pass across the fleet) as
+    // producer so it can run Full Reindex to bootstrap the new version.
+    if (matching.length === 0 && ownEpoch > -Infinity) {
+        const allPeerMax = input.peers.reduce((m, p) => Math.max(m, fullReindexEpoch(p.meta)), -Infinity);
+        if (ownEpoch >= allPeerMax) return 'producer';
+    }
     if (input.peers.length > 0) return 'contributor';
     if (ownEpoch > -Infinity) return 'producer';
     if (input.localFileCount > 0) return 'consumer';

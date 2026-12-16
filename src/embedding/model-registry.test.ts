@@ -90,6 +90,35 @@ describe('activeModelSpec / resolveOverrideSpec', () => {
         expect(formatQueryText('hello', ML97_GBQ4)).toBe('hello');
         expect(formatDocumentText('note', ML97_GBQ4)).toBe('note');
     });
+
+    it('formatDocumentText populates dynamic EmbeddingGemma 2 title slot, sanitizes pipes, and is idempotent', () => {
+        expect(formatDocumentText('body text', EMBEDDINGGEMMA_2, 'Data Mesh'))
+            .toBe('title: Data Mesh | text: body text');
+        // Pipes inside title must be sanitized so they cannot collide with ` | text: `
+        expect(formatDocumentText('body text', EMBEDDINGGEMMA_2, 'Data Mesh | DM | Section'))
+            .toBe('title: Data Mesh — DM — Section | text: body text');
+        // Newlines and excess whitespace in title collapse cleanly
+        expect(formatDocumentText('body text', EMBEDDINGGEMMA_2, '  Line 1\n  Line 2  '))
+            .toBe('title: Line 1 Line 2 | text: body text');
+        // Omitted, empty, or whitespace-only title falls back to `title: none`
+        expect(formatDocumentText('body text', EMBEDDINGGEMMA_2, '')).toBe('title: none | text: body text');
+        expect(formatDocumentText('body text', EMBEDDINGGEMMA_2, '   ')).toBe('title: none | text: body text');
+        // Idempotent: already-formatted dynamic or none-titled text is never double-prefixed
+        const titled = 'title: Custom Note | text: body text';
+        expect(formatDocumentText(titled, EMBEDDINGGEMMA_2)).toBe(titled);
+        expect(formatDocumentText(titled, EMBEDDINGGEMMA_2, 'Other Title')).toBe(titled);
+        const untitled = 'title: none | text: body text';
+        expect(formatDocumentText(untitled, EMBEDDINGGEMMA_2)).toBe(untitled);
+        // Granite ignores title argument and returns text unchanged
+        expect(formatDocumentText('body text', ML97_GBQ4, 'Data Mesh')).toBe('body text');
+    });
+
+    it('EmbeddingGemma 2 declares promptVersion 2 and a WebGPU batch-token cap <= 2700', () => {
+        expect(EMBEDDINGGEMMA_2.promptVersion).toBe(2);
+        expect(ML97_GBQ4.promptVersion).toBeUndefined();
+        expect(EMBEDDINGGEMMA_2.maxWebgpuBatchTokens).toBe(2560);
+        expect(ML97_GBQ4.maxWebgpuBatchTokens).toBeUndefined();
+    });
 });
 
 describe('shouldEvictCacheUrl', () => {

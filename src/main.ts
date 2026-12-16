@@ -2311,7 +2311,8 @@ export default class SeekPlugin extends Plugin {
         const modelChanged = before.repo !== after.repo
             || before.revision !== after.revision
             || before.dim !== after.dim
-            || before.pooling !== after.pooling;
+            || before.pooling !== after.pooling
+            || (before.promptVersion ?? 1) !== (after.promptVersion ?? 1);
         if (!modelChanged) return;
         // The loaded session was built for the previous width and pooling.
         // Drop it so the next search rebuilds the iframe script from the new spec.
@@ -2388,9 +2389,10 @@ export default class SeekPlugin extends Plugin {
         const firstReport = !this.identityHealNotified;
         this.identityHealNotified = true;
         if (firstReport) {
+            const storedPv = (meta as { promptVersion?: number }).promptVersion ?? 1;
             await this.logger.appendError('index-identity-mismatch', new Error(
-                `stored chunker=${meta.chunkerVersion} model=${meta.modelId} rev=${meta.revision} dim=${meta.embeddingDim}` +
-                ` → build chunker=${cur.chunkerVersion} model=${cur.modelId} rev=${cur.revision} dim=${cur.dim}`)).catch(() => {});
+                `stored chunker=${meta.chunkerVersion} model=${meta.modelId} rev=${meta.revision} dim=${meta.embeddingDim} pv=${storedPv}` +
+                ` → build chunker=${cur.chunkerVersion} model=${cur.modelId} rev=${cur.revision} dim=${cur.dim} pv=${cur.promptVersion ?? 1}`)).catch(() => {});
         }
 
         this.identityHealInFlight = true;
@@ -2680,17 +2682,26 @@ export default class SeekPlugin extends Plugin {
         try {
             const meta = await this.store.getMeta();
             if (meta.lastIndexedAt === null) return;   // empty index — first reindex will stamp it
+            const stored = identityFromMeta(meta);
+            const live = pluginIdentity();
             const indexModel = meta.modelId ?? LEGACY_ENGLISH_MODEL_ID;
-            if (indexModel !== this.embedder.modelId) {
+            const modelMismatch = indexModel !== this.embedder.modelId;
+            const identityDrift = !identityMatches(stored, live) && !isChunkerOnlyMismatch(stored, live);
+            if (modelMismatch || identityDrift) {
                 this.modelDriftWarned = true;
+                this.indexHealth = 'degraded';
+                this.degradedReason = 'version';
                 new Notice(
-                    'Seek: the index was built with a different embedding model. ' +
-                    'Open Settings → Seek → Index and choose Reindex — until then, incremental ' +
-                    'indexing is paused and semantic ranking is unreliable.',
+                    modelMismatch
+                        ? 'Seek: the index was built with a different embedding model. ' +
+                          'Open Settings → Seek → Index and choose Reindex — until then, incremental ' +
+                          'indexing is paused and semantic ranking is unreliable.'
+                        : INDEX_STALE_MSG,
                     15000,
                 );
                 await this.logger.appendError('model-index-drift', new Error(
-                    `index=${indexModel} loaded=${this.embedder.modelId}`));
+                    `index=${indexModel} rev=${stored.revision} dim=${stored.dim} pv=${stored.promptVersion ?? 1}` +
+                    ` loaded=${this.embedder.modelId} rev=${live.revision} dim=${live.dim} pv=${live.promptVersion ?? 1}`));
             }
         } catch { /* meta unavailable (store closed mid-teardown) — next load rechecks */ }
     }
@@ -3687,6 +3698,16 @@ export default class SeekPlugin extends Plugin {
             return;
         }
         const empty = isKnownEmptyIndexWithNotes(this.indexInventoryChunks, this.indexableNoteCount());
+        // A version-stale non-empty index requires a full reindex (or peer hydrate),
+        // not incremental catch-up — scheduling catch-up here would either mix
+        // vector spaces or spin on a 15s zero-progress retry loop.
+        if (this.degradedReason === 'version' && !empty) {
+            if (this.indexBootDecisionPending) {
+                this.indexBootDecisionPending = false;
+                this.refreshIndexStatusBar();
+            }
+            return;
+        }
         if (this.indexDropRecovering || (empty && this.settings.sidecarEnabled)) {
             if (shouldStartHydrateFromRecovery({
                 reason: 'post-boot',
@@ -3961,6 +3982,25 @@ export default class SeekPlugin extends Plugin {
         }
     }
 
+    /**
+     * Allow an explicit user-confirmed Full Reindex on a standalone desktop whose
+     * index is version-stale (e.g. promptVersion upgrade on a sandbox/local vault
+     * with no peer sidecars, where resolveFleetRole conservatively returned
+     * 'consumer' for automatic cold builds). Never overrides on mobile, on
+     * automatic skipConfirm builds, when peers exist, or when role is pinned.
+     */
+    private canOverrideFleetForVersionStaleReindex(
+        fleet: { roleSetting: string; matchingPeerPresent: boolean; anyPeerPresent: boolean },
+        skipConfirm: boolean,
+    ): boolean {
+        return !isMobilePlatform()
+            && !skipConfirm
+            && this.degradedReason === 'version'
+            && fleet.roleSetting === 'auto'
+            && !fleet.matchingPeerPresent
+            && !fleet.anyPeerPresent;
+    }
+
     private async executeFullReindexBody(
         gen: number,
         opts?: { skipConfirm?: boolean; onProgress?: (msg: string) => void },
@@ -3973,7 +4013,11 @@ export default class SeekPlugin extends Plugin {
             const fleet = await this.orchestrator.inspectSidecarFleet();
             if (!stillCurrent()) return false;
             this.noteSidecarFleetFlags(fleet);
-            if (fleet && !fleet.mayFullReindex) {
+            if (
+                fleet
+                && !fleet.mayFullReindex
+                && !this.canOverrideFleetForVersionStaleReindex(fleet, !!opts?.skipConfirm)
+            ) {
                 if (fleet.waitingForProducer) {
                     this.waitingForSidecar = true;
                     this.peerSyncPending = true;

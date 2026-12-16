@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
     classifyPreviewLines,
     frontmatterLineRange,
+    resolvePreviewAnchorLine,
     segmentPreviewLine,
     telescopePreviewLimitsFor,
     TELESCOPE_PREVIEW_LIMITS,
     telescopeQueryTerms,
     MAX_LINE_CHARS,
 } from './telescope-preview';
+import { buildPassageTerms } from './passage';
 
 const seg = (text: string, style: 'link' | 'tag' | null = null, mark = false) => ({
     text,
@@ -73,5 +75,46 @@ describe('telescope-preview', () => {
         const joined = out.map(s => s.text).join('');
         expect(joined.endsWith('…')).toBe(true);
         expect(joined.length).toBeLessThanOrEqual(MAX_LINE_CHARS + 1);
+    });
+
+    it('telescopeQueryTerms strips English stopwords (with all-stopword fallback) and folds diacritics', () => {
+        expect(telescopeQueryTerms('bread not rising in the kitchen')).toEqual(['bread', 'rising', 'kitchen']);
+        expect(telescopeQueryTerms('the will')).toEqual(['the', 'will']);
+        expect(telescopeQueryTerms('Café')).toContain('cafe');
+    });
+
+    it('segmentPreviewLine uses word-boundary matching so short terms do not match mid-word', () => {
+        const budget = { marks: 200, styles: 2000 };
+        const out = segmentPreviewLine('Files are grouped up in finding rain', ['up', 'in', 'rain'], budget, false);
+        const marked = out.filter(s => s.mark).map(s => s.text.toLowerCase());
+        // Must mark whole-word "up", "in", "rain" — NOT "up" inside "grouped" or "in" inside "finding".
+        expect(marked).toEqual(['up', 'in', 'rain']);
+    });
+
+    it('resolvePreviewAnchorLine refines chunk start_line to the winning passage line inside the chunk', () => {
+        const lines = [
+            '---',
+            'title: Billing',
+            '---',
+            '# Billing',
+            'Intro line 1',
+            'Intro line 2',
+            '## Webhooks',
+            'Opening overview line',
+            'More filler text',
+            'Even more filler text',
+            '- Webhook retries:',
+            '  - Exponential backoff up to 5 attempts',
+        ];
+        const passageTerms = buildPassageTerms('webhook backoff', () => 0);
+        const anchor = resolvePreviewAnchorLine(lines, {
+            anchorLine: 6,
+            anchorEndLine: 11,
+            passageTerms,
+            firstMarkLine: 6,
+            fm: { from: 0, toExclusive: 3 },
+            hideFm: true,
+        });
+        expect(anchor).toBe(10); // "- Webhook retries:" line inside the chunk, not chunk top (6)
     });
 });

@@ -178,21 +178,57 @@ export function buildPassageTerms(
     return out;
 }
 
-// Score every sentence and return the best, or null when NO term matches
-// anywhere — the caller falls back to the chunk head (dense-only matches keep
-// today's behavior until the fine-binary child-sig layer lands and localizes
-// them). Matching runs over a lowercased view; offsets transfer back because
-// toLowerCase is length-preserving for the scripts the vault carries (the same
-// bet highlight.ts already makes).
+// Max span count & char width for adjacent sliding windows (parent + child
+// bullets / short heading + body). Kept compact so unrelated paragraphs never
+// merge into one window.
+const MAX_WINDOW_SPANS = 3;
+const MAX_WINDOW_CHARS = 360;
+// Modest left-context budget when anchoring mid-chunk on a newline-delimited
+// line (e.g. a sub-bullet directly beneath its parent bullet or heading).
+const LEFT_CONTEXT_CHARS = 40;
+
+interface ScoredSpan {
+    span: SentenceSpan;
+    termTfs: number[];
+    distinctTerms: number;
+    marks: Array<[number, number]>;
+}
+
+function scoreSpanBM25(
+    start: number,
+    end: number,
+    termTfs: number[],
+    terms: PassageTerm[],
+): number {
+    const norm = K1 * (1 - B + B * ((end - start) / PIVOT_CHARS));
+    let score = 0;
+    for (let ti = 0; ti < terms.length; ti++) {
+        const tf = termTfs[ti];
+        if (tf > 0) score += terms[ti].idf * (tf * (K1 + 1)) / (tf + norm);
+    }
+    if (score <= 0) return 0;
+    return score * (1 + 1 / Math.log(PIVOT_CHARS + start));
+}
+
+// Score every sentence AND tight 2-3 sentence/line sliding windows (when first
+// and last spans both carry hits and together cover strictly more distinct
+// query terms than any constituent single span — e.g., parent bullet + child
+// bullet). Returns the best passage, or null when NO term matches anywhere.
 export function bestPassage(text: string, terms: PassageTerm[]): Passage | null {
     if (terms.length === 0) return null;
     const lower = text.toLowerCase();
+    const spans = segmentSentences(text);
+    if (spans.length === 0) return null;
+
+    const scoredSpans: ScoredSpan[] = [];
     let best: Passage | null = null;
-    for (const span of segmentSentences(text)) {
-        const norm = K1 * (1 - B + B * ((span.end - span.start) / PIVOT_CHARS));
-        let score = 0;
+
+    for (const span of spans) {
+        const termTfs = new Array<number>(terms.length).fill(0);
+        let distinctTerms = 0;
         const marks: Array<[number, number]> = [];
-        for (const t of terms) {
+        for (let ti = 0; ti < terms.length; ti++) {
+            const t = terms[ti];
             let tf = 0;
             t.re.lastIndex = span.start;
             let m: RegExpExecArray | null;
@@ -200,25 +236,113 @@ export function bestPassage(text: string, terms: PassageTerm[]): Passage | null 
                 marks.push([m.index, m.index + m[0].length]);
                 tf++;
             }
-            if (tf > 0) score += t.idf * (tf * (K1 + 1)) / (tf + norm);
+            if (tf > 0) {
+                termTfs[ti] = tf;
+                distinctTerms++;
+            }
         }
-        if (score <= 0) continue;
-        score *= 1 + 1 / Math.log(PIVOT_CHARS + span.start);
+        scoredSpans.push({ span, termTfs, distinctTerms, marks });
+        if (distinctTerms === 0) continue;
+        const score = scoreSpanBM25(span.start, span.end, termTfs, terms);
         if (best === null || score > best.score) {
             marks.sort((a, b) => a[0] - b[0]);
             best = { start: span.start, end: span.end, score, marks };
         }
     }
+
+    // Multi-span sliding windows (2..MAX_WINDOW_SPANS adjacent spans) for
+    // multi-word queries: only combine when BOTH endpoints have hits and the
+    // window achieves strictly higher distinct-term coverage than every single
+    // span inside it (so an unrelated neighbor sentence is never dragged in).
+    if (terms.length >= 2 && scoredSpans.length >= 2) {
+        for (let i = 0; i < scoredSpans.length; i++) {
+            if (scoredSpans[i].distinctTerms === 0) continue;
+            const combinedTfs = scoredSpans[i].termTfs.slice();
+            let maxSingleDistinct = scoredSpans[i].distinctTerms;
+            const winStart = scoredSpans[i].span.start;
+
+            for (let len = 2; len <= MAX_WINDOW_SPANS && i + len - 1 < scoredSpans.length; len++) {
+                const last = scoredSpans[i + len - 1];
+                const winEnd = last.span.end;
+                if (winEnd - winStart > MAX_WINDOW_CHARS) break;
+                for (let ti = 0; ti < terms.length; ti++) {
+                    combinedTfs[ti] = Math.min(MAX_TF, combinedTfs[ti] + last.termTfs[ti]);
+                }
+                if (last.distinctTerms > maxSingleDistinct) maxSingleDistinct = last.distinctTerms;
+                if (last.distinctTerms === 0) continue;
+
+                let combinedDistinct = 0;
+                for (let ti = 0; ti < terms.length; ti++) {
+                    if (combinedTfs[ti] > 0) combinedDistinct++;
+                }
+                if (combinedDistinct <= maxSingleDistinct) continue;
+
+                const score = scoreSpanBM25(winStart, winEnd, combinedTfs, terms);
+                if (best === null || score > best.score) {
+                    const marks: Array<[number, number]> = [];
+                    for (let k = i; k < i + len; k++) marks.push(...scoredSpans[k].marks);
+                    marks.sort((a, b) => a[0] - b[0]);
+                    best = { start: winStart, end: winEnd, score, marks };
+                }
+            }
+        }
+    }
+
     return best;
 }
 
+/** 0-based line index of the winning passage start inside `text`, or null on no match. */
+export function bestPassageLine(text: string, terms: PassageTerm[]): number | null {
+    const best = bestPassage(text, terms);
+    if (best === null) return null;
+    let line = 0;
+    for (let i = 0; i < best.start; i++) {
+        if (text.charCodeAt(i) === 10) line++;
+    }
+    return line;
+}
+
+// Back up `start` to include up to LEFT_CONTEXT_CHARS from an immediately
+// adjacent preceding non-empty line (single newline — parent bullet or heading
+// above a matched sub-bullet), never crossing a blank line (\n\n) or mid-sentence
+// inline prose boundary.
+function expandLeftLineContext(text: string, start: number, firstMark: number, maxLen: number): number {
+    if (start <= 0) return start;
+    // Check if there is a newline immediately before `start` (allowing indentation).
+    let pos = start - 1;
+    while (pos >= 0 && (text[pos] === ' ' || text[pos] === '\t')) pos--;
+    if (pos < 0 || text[pos] !== '\n') return start;
+
+    // Locate the start of the preceding line; bail on a blank line (paragraph break).
+    const prevLineEnd = pos;
+    let prevLineStart = text.lastIndexOf('\n', prevLineEnd - 1) + 1;
+    if (text.slice(prevLineStart, prevLineEnd).trim().length === 0) return start;
+
+    // Trim leading whitespace on the preceding line.
+    while (prevLineStart < prevLineEnd && WS.test(text[prevLineStart])) prevLineStart++;
+    const lineLen = prevLineEnd - prevLineStart;
+    if (lineLen <= 0) return start;
+
+    // Limit left context to LEFT_CONTEXT_CHARS (snapping to word boundary if the
+    // preceding line is longer) AND ensure firstMark still fits comfortably.
+    let candidate = prevLineStart;
+    if (lineLen > LEFT_CONTEXT_CHARS) {
+        candidate = prevLineEnd - LEFT_CONTEXT_CHARS;
+        const sp = text.indexOf(' ', candidate);
+        if (sp > candidate && sp < prevLineEnd) candidate = sp + 1;
+    }
+    if (firstMark > candidate + maxLen - 20) return start;
+    return candidate;
+}
+
 // The snippet window: [start, end) into `text`, `maxLen` chars anchored on the
-// best passage's sentence START (a clean reading boundary — no more windows
-// opening mid-word 40 chars before a match). One guard: if the best sentence is
-// so long that its first term hit would fall OUTSIDE the window, slide the
-// start up to 40 chars of left context before that hit (the old behavior's one
-// virtue, kept for the wall-of-text case). No-match/no-term queries return the
-// chunk head — byte-identical to the old fallback.
+// best passage's sentence START (a clean reading boundary). When anchoring on a
+// newline-delimited line (e.g. a sub-bullet), includes modest left context
+// (~40 chars) from the immediately adjacent preceding line so parent bullet /
+// heading context isn't chopped off. One guard: if the best sentence is so long
+// that its first term hit would fall OUTSIDE the window, slide the start up to
+// 40 chars of left context before that hit. No-match/no-term queries return the
+// chunk head.
 export function passageWindow(
     text: string,
     terms: PassageTerm[],
@@ -230,7 +354,9 @@ export function passageWindow(
         start = best.start;
         const firstMark = best.marks.length > 0 ? best.marks[0][0] : start;
         if (firstMark > start + maxLen - 20) {
-            start = Math.max(start, firstMark - 40);
+            start = Math.max(start, firstMark - LEFT_CONTEXT_CHARS);
+        } else {
+            start = expandLeftLineContext(text, start, firstMark, maxLen);
         }
     }
     return { start, end: Math.min(text.length, start + maxLen) };

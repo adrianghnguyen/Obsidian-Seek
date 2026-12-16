@@ -21,7 +21,7 @@ import type { SearchOrchestrator } from '../search/search';
 import type { SeekLogger } from '../diagnostics/logger';
 import { ENGLISH_STOPWORDS, distinctQueryTerms, foldForMatch } from '../search/bm25';
 import { buildHighlightRanges } from '../render/highlight';
-import { buildPassageTerms, markPattern } from '../render/passage';
+import { bestPassage, bestPassageLine, buildPassageTerms, markPattern, type PassageTerm } from '../render/passage';
 import { parseQuery } from '../search/query-parser';
 import { parseTextSearchMode, literalMarkPattern, literalPassageTerms } from '../search/text-search-mode';
 import { matchStrength } from '../search/dense-stats';
@@ -114,6 +114,79 @@ export const TITLE_NAV_COVERAGE_MIN = 0.5;
 
 export function titleNavCoverage(r: ScoredChunk, navTitleBoost: number): number {
     return navTitleBoost > 0 ? r.ranking_signals.title_boost / navTitleBoost : 0;
+}
+
+/**
+ * Decides whether a result should open/preview at line 0 (title navigation) vs
+ * jumping to the matched chunk section. Keeps scroll-to-top for single-term or
+ * root-chunk known-item hits, but lets multi-word queries that hit a deeper
+ * section body jump directly to the matched context.
+ */
+export function shouldUseTitleNav(
+    r: ScoredChunk,
+    navTitleBoost: number,
+    cleanedQuery: string,
+    idfOf: (term: string) => number = () => 0,
+): boolean {
+    if (titleNavCoverage(r, navTitleBoost) < TITLE_NAV_COVERAGE_MIN) return false;
+    const headingDepth = r.heading_path?.length ?? 0;
+    if (headingDepth === 0 || !r.content) return true;
+    const terms = buildPassageTerms(cleanedQuery, idfOf);
+    if (terms.length < 2) return true;
+    // Count how many distinct query terms match in this deeper section's body.
+    const lower = r.content.toLowerCase();
+    let matchedBodyTerms = 0;
+    for (const t of terms) {
+        t.re.lastIndex = 0;
+        if (t.re.test(lower)) matchedBodyTerms++;
+    }
+    if (matchedBodyTerms >= 2 && bestPassage(r.content, terms) !== null) return false;
+    return true;
+}
+
+/**
+ * Resolves the raw snippet markdown for a modal row. Reuses the search pipeline's
+ * IDF-weighted `r.snippet` when the char window matches; recomputes with live
+ * BM25 corpus IDF when expanded or when `r.snippet` is absent.
+ */
+export function resolveModalSnippet(
+    r: Pick<ScoredChunk, 'content' | 'snippet'>,
+    cleanedQuery: string,
+    exactTextSearch: boolean,
+    limitsChars: number,
+    baseChars: number,
+    idfOf: (term: string) => number,
+): string {
+    const hasTextQuery = cleanedQuery.trim().length > 0;
+    if (!hasTextQuery) return makeSnippet(r.content, '', limitsChars);
+    if (!exactTextSearch && limitsChars === baseChars && r.snippet) {
+        return r.snippet;
+    }
+    const passageTerms = exactTextSearch
+        ? literalPassageTerms(parseTextSearchMode(cleanedQuery).mode)
+        : buildPassageTerms(cleanedQuery, idfOf);
+    return makeSnippet(r.content, passageTerms, limitsChars);
+}
+
+/**
+ * Refines a chunk's 1-based [startLine, endLine] span to the 0-based file line
+ * of the winning passage inside the chunk (falling back to startLine - 1).
+ */
+export function resolveChunkTargetLine(
+    fileContent: string,
+    startLine: number,
+    endLine: number,
+    terms: PassageTerm[],
+): number {
+    const baseLine = Math.max(0, startLine - 1);
+    if (terms.length === 0 || !fileContent) return baseLine;
+    const lines = fileContent.split('\n');
+    if (baseLine >= lines.length) return Math.max(0, lines.length - 1);
+    const sliceEnd = endLine >= startLine
+        ? Math.min(lines.length, endLine)
+        : Math.min(lines.length, baseLine + 80);
+    const rel = bestPassageLine(lines.slice(baseLine, sliceEnd).join('\n'), terms);
+    return rel !== null ? baseLine + rel : baseLine;
 }
 
 // (sanitizeSnippet lives in ./snippet, and maskNonBodyText / escapeRegExp / the
@@ -1807,14 +1880,16 @@ export class SeekSearchModal extends Modal {
         }
 
         const limits = this.effectiveSnippetLimits();
-        const passageTerms = hasTextQuery
-            ? (exactTextSearch
-                ? literalPassageTerms(parseTextSearchMode(cleanedQuery).mode)
-                : buildPassageTerms(cleanedQuery, () => 0))
-            : [];
-        const rawSnippet = hasTextQuery
-            ? makeSnippet(r.content, passageTerms, limits.chars)
-            : makeSnippet(r.content, '', limits.chars);
+        const baseChars = SNIPPET_PREVIEW_LIMITS[this.settings.snippetPreview].chars;
+        const idfOf = (t: string): number => this.orchestrator.bm25Cache?.termDocFraction(t) ?? 0;
+        const rawSnippet = resolveModalSnippet(
+            r,
+            cleanedQuery,
+            exactTextSearch,
+            limits.chars,
+            baseChars,
+            idfOf,
+        );
         const snippet = sanitizeSnippet(rawSnippet);
         const snippetKey = `${limits.lines}\x1e${limits.chars}\x1e${snippet}`;
         if (snippetKey === row.lastSnippet) return; // unchanged — skip the markdown re-render
@@ -2153,11 +2228,16 @@ export class SeekSearchModal extends Modal {
         if (!r) return;
         const { cleanedQuery } = parseQuery(this.lastQuery);
         const terms = telescopeQueryTerms(cleanedQuery);
-        const titleNav = this.titleCoverage(r) >= TITLE_NAV_COVERAGE_MIN;
+        const idfOf = (t: string): number => this.orchestrator.bm25Cache?.termDocFraction(t) ?? 0;
+        const passageTerms = cleanedQuery.trim() ? buildPassageTerms(cleanedQuery, idfOf) : [];
+        const titleNav = shouldUseTitleNav(r, this.settings.navTitleBoost, cleanedQuery, idfOf);
         const anchorLine = titleNav ? 0 : (r.start_line > 0 ? r.start_line - 1 : null);
+        const anchorEndLine = titleNav ? null : (r.end_line > 0 ? r.end_line - 1 : null);
         this.telescopePreview.schedulePaint({
             notePath: r.note_path,
             anchorLine,
+            anchorEndLine,
+            passageTerms: titleNav ? undefined : passageTerms,
             terms,
             collapseFrontmatter: this.settings.telescopePreviewCollapseFrontmatter,
             depth: this.settings.telescopePreviewDepth,
@@ -2277,7 +2357,9 @@ export class SeekSearchModal extends Modal {
         // Emit click event BEFORE opening the file — the file-open switches
         // workspace state and might cancel pending work. We don't await the
         // logger write so click latency stays imperceptible.
-        const titleNav = this.titleCoverage(r) >= TITLE_NAV_COVERAGE_MIN;
+        const cleanedQuery = (this.latestSearchEntry?.cleanedQuery ?? this.earlyCleanedQuery ?? '').trim();
+        const idfOf = (t: string): number => this.orchestrator.bm25Cache?.termDocFraction(t) ?? 0;
+        const titleNav = shouldUseTitleNav(r, this.settings.navTitleBoost, cleanedQuery, idfOf);
         this.emitClick(r, rank, titleNav);
         this.captureRecent();
 
@@ -2307,32 +2389,32 @@ export class SeekSearchModal extends Modal {
         // Native search-style highlight of the matched terms (same transient
         // flash core Search uses), passed via ephemeral state on the open call.
         // Title-nav hits open at the top — skip chunk highlight/scroll.
-        const eState = titleNav ? undefined : await this.buildMatchHighlight(file, r);
+        const openContext = titleNav ? null : await this.buildMatchHighlight(file, r);
+        const eState = openContext?.eState;
 
         const leaf = await openFileAtTarget(this.app, file, target, { eState, background: keepOpen });
         if (titleNav) this.scrollLeafToTop(leaf);
-        else this.scrollLeafToChunk(leaf, r);
+        else this.scrollLeafToChunk(leaf, r, openContext?.targetLine);
         if (keepOpen) this.field?.focus();
         else this.close();
     }
 
     // Build the ephemeral-state `match` payload Obsidian's view layer uses to
-    // paint the transient search highlight. `match.matches` are [from,to] char
-    // offsets into `match.content` (the full note text) — the same contract
-    // core Search and heading-link navigation rely on (untyped in the public
-    // API, hence the `Record<string,unknown>` return). Returns undefined when
-    // there's nothing to highlight so the open call falls back to plain nav.
-    //
-    // Chunks store only start_line (no char offset), so we resolve the chunk's
-    // first-line offset here and search the chunk window for the query tokens —
-    // the same "earliest matching token in the chunk" logic makeSnippet uses,
-    // so the highlight lands on the text the snippet already showed.
-    private async buildMatchHighlight(file: TFile, r: ScoredChunk): Promise<Record<string, unknown> | undefined> {
-        if (r.start_line <= 0) return undefined;
-        const tokens = [...distinctQueryTerms(this.latestSearchEntry?.cleanedQuery ?? '')];
-        if (tokens.length === 0) return undefined;
+    // paint the transient search highlight, plus the refined 0-based target line
+    // of the winning passage inside the chunk.
+    private async buildMatchHighlight(
+        file: TFile,
+        r: ScoredChunk,
+    ): Promise<{ eState?: Record<string, unknown>; targetLine?: number } | null> {
+        if (r.start_line <= 0) return null;
+        const cleanedQuery = this.latestSearchEntry?.cleanedQuery ?? this.earlyCleanedQuery ?? '';
+        const tokens = [...distinctQueryTerms(cleanedQuery)];
+        if (tokens.length === 0) return null;
 
         const content = await this.app.vault.cachedRead(file);
+        const idfOf = (t: string): number => this.orchestrator.bm25Cache?.termDocFraction(t) ?? 0;
+        const passageTerms = buildPassageTerms(cleanedQuery, idfOf);
+        const targetLine = resolveChunkTargetLine(content, r.start_line, r.end_line, passageTerms);
 
         // Walk to the char offset of the chunk's first line (start_line is 1-based).
         let lineStart = 0;
@@ -2341,20 +2423,28 @@ export class SeekSearchModal extends Modal {
             if (nl === -1) { lineStart = content.length; break; }
             lineStart = nl + 1;
         }
-        // Bound the search to the chunk body (+slack for snippet trailing context)
-        // so we never highlight a same-token hit elsewhere in the note.
-        const windowEnd = Math.min(content.length, lineStart + r.content.length + 200);
+        // Bound the search to the chunk's full line span when end_line is valid
+        // (covers split part 2+ chunks whose start_line is the parent heading's),
+        // falling back to content.length + 200 slack.
+        let windowEnd = Math.min(content.length, lineStart + r.content.length + 200);
+        if (r.end_line >= r.start_line) {
+            let lineEnd = lineStart;
+            for (let i = r.start_line - 1; i < r.end_line; i++) {
+                const nl = content.indexOf('\n', lineEnd);
+                if (nl === -1) { lineEnd = content.length; break; }
+                lineEnd = nl + 1;
+            }
+            windowEnd = Math.max(windowEnd, Math.min(content.length, lineEnd));
+        }
 
         // Find + order the highlight ranges over a markup-masked view of the note
         // (word-boundary match per query token, stopwords/single-chars skipped via
-        // the SAME ENGLISH_STOPWORDS set BM25 uses; see ./highlight). buildHighlight-
-        // Ranges returns them sorted ascending & disjoint — required because eState's
-        // CodeMirror RangeSet mis-paints out-of-order ranges, which is exactly what
-        // happens when a later query token matches EARLIER in the note than an
-        // earlier token (a term that also appears in the title or an intro line).
+        // the SAME ENGLISH_STOPWORDS set BM25 uses; see ./highlight).
         const matches = buildHighlightRanges(content, tokens, lineStart, windowEnd, ENGLISH_STOPWORDS);
-        if (matches.length === 0) return undefined;
-        return { match: { content, matches } };
+        return {
+            eState: matches.length > 0 ? { match: { content, matches } } : undefined,
+            targetLine,
+        };
     }
 
     // Move the leaf's editor cursor to the matched chunk's start line and scroll
@@ -2369,14 +2459,15 @@ export class SeekSearchModal extends Modal {
         }
     }
 
-    private scrollLeafToChunk(leaf: { view: unknown }, r: ScoredChunk): void {
+    private scrollLeafToChunk(leaf: { view: unknown }, r: ScoredChunk, targetLine?: number): void {
         const view = leaf.view;
         if (view instanceof MarkdownView && r.start_line > 0) {
             const editor = view.editor;
-            editor.setCursor({ line: Math.max(0, r.start_line - 1), ch: 0 });
+            const line = targetLine !== undefined ? targetLine : Math.max(0, r.start_line - 1);
+            editor.setCursor({ line, ch: 0 });
             editor.scrollIntoView({
-                from: { line: r.start_line - 1, ch: 0 },
-                to: { line: r.end_line, ch: 0 },
+                from: { line, ch: 0 },
+                to: { line: Math.max(line, r.end_line - 1), ch: 0 },
             }, true);
         }
     }

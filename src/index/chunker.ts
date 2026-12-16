@@ -515,37 +515,100 @@ export class MarkdownChunker {
 function parseFrontmatter(yaml: string): Record<string, unknown> {
     const result: Record<string, unknown> = {};
     const lines = yaml.split('\n');
+    const KEY_RE = /^([A-Za-z0-9_-]+):\s*(.*)$/;
+    const LIST_ITEM_RE = /^\s*-\s+(.+)$/;
+    const BLOCK_SCALAR_RE = /^([>|])[+-]?$/;
+    const INDENTED_KEY_RE = /^\s+[A-Za-z0-9_-]+:\s/;
     let i = 0;
     while (i < lines.length) {
-        const line = lines[i];
-        const m = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+        const line = lines[i].replace(/\r$/, '');
+        const m = KEY_RE.exec(line);
         if (!m) { i++; continue; }
         const key = m[1];
         const valueStr = m[2].trim();
 
-        if (valueStr === '') {
-            // Block scalar — could be a list. Peek next lines for "  - item".
-            const items: string[] = [];
+        const blockM = BLOCK_SCALAR_RE.exec(valueStr);
+        if (blockM) {
+            const isLiteral = blockM[1] === '|';
+            const scalarLines: string[] = [];
             let j = i + 1;
             while (j < lines.length) {
-                const next = lines[j];
-                const listM = /^\s+-\s*(.+)$/.exec(next);
-                if (!listM) break;
-                items.push(stripQuotes(listM[1].trim()));
+                const next = lines[j].replace(/\r$/, '');
+                if (next.trim() === '') {
+                    scalarLines.push('');
+                    j++;
+                    continue;
+                }
+                if (!/^\s+/.test(next)) break;
+                scalarLines.push(next.trim());
                 j++;
             }
-            result[key] = items;
+            while (scalarLines.length > 0 && scalarLines[scalarLines.length - 1] === '') scalarLines.pop();
+            result[key] = isLiteral
+                ? scalarLines.join('\n').trim()
+                : scalarLines.filter(Boolean).join(' ').trim();
             i = j;
             continue;
         }
 
-        if (valueStr.startsWith('[') && valueStr.endsWith(']')) {
+        if (valueStr === '') {
+            // Block list (indented or 0-indent `- item`) or indented multiline scalar.
+            const items: string[] = [];
+            let j = i + 1;
+            while (j < lines.length) {
+                const next = lines[j].replace(/\r$/, '');
+                const listM = LIST_ITEM_RE.exec(next);
+                if (listM) {
+                    let rawItem = listM[1].trim();
+                    j++;
+                    // Fold wrapped indented continuation lines belonging to this list item.
+                    while (j < lines.length) {
+                        const cont = lines[j].replace(/\r$/, '');
+                        if (!/^\s+\S/.test(cont) || LIST_ITEM_RE.test(cont)) break;
+                        rawItem = `${rawItem} ${cont.trim()}`;
+                        j++;
+                    }
+                    items.push(stripQuotes(rawItem));
+                    continue;
+                }
+                break;
+            }
+            if (items.length > 0) {
+                result[key] = items;
+                i = j;
+                continue;
+            }
+            // No list items — check for indented multiline scalar continuation (skip nested maps).
+            const contLines: string[] = [];
+            while (j < lines.length) {
+                const next = lines[j].replace(/\r$/, '');
+                if (!/^\s+\S/.test(next) || LIST_ITEM_RE.test(next) || INDENTED_KEY_RE.test(next)) break;
+                contLines.push(next.trim());
+                j++;
+            }
+            result[key] = contLines.length > 0 ? stripQuotes(contLines.join(' ')) : [];
+            i = j;
+            continue;
+        }
+
+        const isSingleWikilink = /^\[\[[^\]]+\]\]$/.test(valueStr);
+        if (!isSingleWikilink && valueStr.startsWith('[') && valueStr.endsWith(']')) {
             const inner = valueStr.slice(1, -1).trim();
             result[key] = inner ? inner.split(',').map(s => stripQuotes(s.trim())) : [];
+            i++;
         } else {
-            result[key] = stripQuotes(valueStr);
+            let combined = valueStr;
+            let j = i + 1;
+            // Fold wrapped indented continuation lines for plain/quoted multiline scalars.
+            while (j < lines.length) {
+                const cont = lines[j].replace(/\r$/, '');
+                if (!/^\s+\S/.test(cont) || LIST_ITEM_RE.test(cont)) break;
+                combined = `${combined} ${cont.trim()}`;
+                j++;
+            }
+            result[key] = stripQuotes(combined);
+            i = j;
         }
-        i++;
     }
     return result;
 }
@@ -689,7 +752,7 @@ const SUFFIX_SKIP_KEYS = new Set(['aliases', 'alias', ...MACHINERY_KEYS]);
 // way — dates remain queryable via [key:value] filters); a date FOLLOWED BY
 // FREE TEXT no longer matches, so the whole value (date digits and all)
 // survives as ordinary searchable text instead of being dropped.
-const INERT_VALUE_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|-?\d+(?:\.\d+)?|true|false|yes|no|on|off)$/i;
+const INERT_VALUE_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|-?\d+(?:\.\d+)?|true|false|yes|no|on|off|null)$/i;
 
 // Shape gate: by-FORM junk the type-filter misses (frontmatter census, 2026-06-18).
 // A number-list is >=2 all-numeric tokens — lat/long coordinate strings and value

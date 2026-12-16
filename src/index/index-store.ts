@@ -366,6 +366,7 @@ export interface MetaConfig {
     chunkerVersion?: number;
     analyzerVersion?: string;
     revision?: string | null;
+    promptVersion?: number;
     // Corpus dense-cosine background (see dense-stats.ts). Drive the
     // corpus-AGNOSTIC display calibration + answerability gate: z = (cos − bgMean)
     // / bgStd is unitless and transfers across vaults/encoders. Computed at FULL
@@ -849,12 +850,17 @@ export class IndexStore {
             // A concurrent open already assigned a handle; close the extra.
             previous.close();
         }
-        // GAP-3: openDb's onversionchange closes the connection on a cross-window
-        // schema upgrade but leaves this.db pointing at the now-closed handle, so
-        // every later op throws an opaque InvalidStateError. Re-wire it to also drop
-        // the reference → requireDb fails cleanly ("not opened"), and a later open()
-        // can rebuild. (The IndexCoordinator mutex serializes Seek's OWN writes, not
-        // another vault window's versionchange.)
+        this.bindVersionChange(opened);
+        // Scoped DBs are seek-index:<appId>. A leftover bare seek-index from an
+        // older build is harmless; fire-and-forget deleteDatabase here can wedge
+        // LevelDB across vault windows on the shared Electron origin.
+    }
+
+    // GAP-3: openDb's onversionchange closes the connection on a cross-window
+    // schema upgrade but leaves this.db pointing at the now-closed handle, so
+    // every later op throws an opaque InvalidStateError. Wire every open/reopen
+    // handle (open() + forceReset()) to drop this.db + countInFlight cleanly.
+    private bindVersionChange(opened: IDBDatabase): void {
         opened.onversionchange = () => {
             console.warn('[seek] versionchange received — closing + dropping connection');
             opened.close();
@@ -863,9 +869,6 @@ export class IndexStore {
                 this.countInFlight = null;
             }
         };
-        // Scoped DBs are seek-index:<appId>. A leftover bare seek-index from an
-        // older build is harmless; fire-and-forget deleteDatabase here can wedge
-        // LevelDB across vault windows on the shared Electron origin.
     }
 
     close(): void {
@@ -903,7 +906,9 @@ export class IndexStore {
             // deleteDatabase was blocked — another window/tab holds the DB.
             // Try a timed open+clear as fallback.
             try {
-                this.db = await openDbWithTimeout(this._dbName, 3000);
+                const opened = await openDbWithTimeout(this._dbName, 3000);
+                this.db = opened;
+                this.bindVersionChange(opened);
                 await this.clearAllStores();
                 return { nuked: false };
             } catch (fallbackErr) {
@@ -917,7 +922,9 @@ export class IndexStore {
         }
         // 2. deleteDatabase succeeded — reopen the empty DB.
         try {
-            this.db = await openDb(this._dbName);
+            const opened = await openDb(this._dbName);
+            this.db = opened;
+            this.bindVersionChange(opened);
             return { nuked: true };
         } catch (e) {
             return { nuked: false, error: `reopened DB after delete failed: ${e instanceof Error ? e.message : String(e)}` };

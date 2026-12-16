@@ -100,6 +100,30 @@ describe('resolveFleetRole', () => {
             localFileCount: 3000,
         })).toBe('producer');
     });
+
+    it('auto: lead desktop stays producer across a promptVersion bump when all peers are stale', () => {
+        const expectV2 = { ...EXPECT, promptVersion: 2 };
+        const peerOld = meta({ deviceId: 'laptop', lastFullReindex: '2026-10-01T00:00:00Z', promptVersion: 1 });
+        const ownLead = meta({ deviceId: 'desktop-lead', lastFullReindex: '2026-10-14T00:00:00Z', promptVersion: 1 });
+        // Lead desktop (newest full pass) stays producer so it can run Full Reindex to bootstrap v2.
+        expect(resolveFleetRole({
+            roleSetting: 'auto',
+            isMobile: false,
+            ownMeta: ownLead,
+            peers: [{ deviceId: 'laptop', meta: peerOld }],
+            expect: expectV2,
+            localFileCount: 3000,
+        })).toBe('producer');
+        // Follower desktop (older full pass) stays contributor and waits for the lead.
+        expect(resolveFleetRole({
+            roleSetting: 'auto',
+            isMobile: false,
+            ownMeta: peerOld,
+            peers: [{ deviceId: 'desktop-lead', meta: ownLead }],
+            expect: expectV2,
+            localFileCount: 3000,
+        })).toBe('contributor');
+    });
 });
 
 describe('consumer lock gates', () => {

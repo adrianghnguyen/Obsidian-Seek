@@ -32,6 +32,7 @@ export interface IndexIdentity {
     modelId: string; // embedding model repo (embedder.ts)
     revision: string | null; // pinned model commit sha, or null = track main (embedder.ts)
     dim: number; // embedding dimension (embedder.ts)
+    promptVersion?: number; // prompt-template version (model-registry.ts); omitted/1 = legacy/unprompted
 }
 
 // Read lazily (only when CALLED, never at module load) so the Phase-2
@@ -49,6 +50,7 @@ export function pluginIdentity(): IndexIdentity {
         modelId: spec.repo,
         revision: spec.revision,
         dim: spec.dim,
+        promptVersion: spec.promptVersion ?? 1,
     };
 }
 
@@ -73,21 +75,23 @@ export function identityMatches(a: IndexIdentity, b: IndexIdentity): boolean {
         a.chunkerVersion === b.chunkerVersion &&
         a.modelId === b.modelId &&
         a.revision === b.revision &&
-        a.dim === b.dim
+        a.dim === b.dim &&
+        (a.promptVersion ?? 1) === (b.promptVersion ?? 1)
     );
 }
 
 // A stamped index whose only dense-invalidating drift is CHUNKER_VERSION.
-// Same model/revision/dim → vectors are still in the live space; catch-up can
-// re-pack dirty files (chunk-diff keeps unchanged ids). Unstamped indexes
-// (chunkerVersion mapped to -1) are NOT this case — they keep the in-place
-// stamp path. Model/dim/revision drift still needs a full rebuild.
+// Same model/revision/dim/promptVersion → vectors are still in the live space;
+// catch-up can re-pack dirty files (chunk-diff keeps unchanged ids). Unstamped
+// indexes (chunkerVersion mapped to -1) are NOT this case — they keep the in-place
+// stamp path. Model/dim/revision/promptVersion drift still needs a full rebuild.
 export function isChunkerOnlyMismatch(stored: IndexIdentity, live: IndexIdentity): boolean {
     return stored.chunkerVersion >= 0
         && stored.chunkerVersion !== live.chunkerVersion
         && stored.modelId === live.modelId
         && stored.revision === live.revision
-        && stored.dim === live.dim;
+        && stored.dim === live.dim
+        && (stored.promptVersion ?? 1) === (live.promptVersion ?? 1);
 }
 
 // The identity a STORED index reports, for comparison against pluginIdentity() via
@@ -100,6 +104,7 @@ export function isChunkerOnlyMismatch(stored: IndexIdentity, live: IndexIdentity
 // (analyzerVersion / dbVersion / sidecarFormat are carried for completeness but are
 // not compared by identityMatches.)
 export function identityFromMeta(meta: MetaConfig): IndexIdentity {
+    const pv = (meta as MetaConfig & { promptVersion?: number }).promptVersion;
     return {
         dbVersion: meta.schemaVersion,
         chunkerVersion: meta.chunkerVersion ?? -1,
@@ -108,6 +113,7 @@ export function identityFromMeta(meta: MetaConfig): IndexIdentity {
         modelId: meta.modelId ?? LEGACY_ENGLISH_MODEL_ID,
         revision: meta.revision ?? null,
         dim: meta.embeddingDim,
+        promptVersion: typeof pv === 'number' && Number.isFinite(pv) ? pv : 1,
     };
 }
 
@@ -155,10 +161,15 @@ export function shouldStampLiveIdentity(mode: 'full' | 'incremental', storeWasEm
 //                current — worst case stale chunk BOUNDARIES (same text, same model →
 //                stale, never wrong). The caller then proves the files are unchanged.
 export function identityHealEligibility(
-    meta: Pick<MetaConfig, 'chunkerVersion' | 'modelId' | 'embeddingDim'>,
-    live: { modelId: string; dim: number } = { modelId: currentModelSpec().repo, dim: currentModelSpec().dim },
+    meta: Pick<MetaConfig, 'chunkerVersion' | 'modelId' | 'embeddingDim'> & { promptVersion?: number },
+    live: { modelId: string; dim: number; promptVersion?: number } = {
+        modelId: currentModelSpec().repo,
+        dim: currentModelSpec().dim,
+        promptVersion: currentModelSpec().promptVersion ?? 1,
+    },
 ): 'stale' | 'eligible' {
     if (meta.chunkerVersion !== undefined) return 'stale';                 // present, differing → genuinely old
     if (meta.modelId !== live.modelId || meta.embeddingDim !== live.dim) return 'stale'; // cross-model guard
+    if ((meta.promptVersion ?? 1) !== (live.promptVersion ?? 1)) return 'stale'; // prompt-template guard
     return 'eligible';
 }

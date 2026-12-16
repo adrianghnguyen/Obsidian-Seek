@@ -12,6 +12,8 @@ import { CHUNKER_VERSION } from './chunker';
 import { ANALYZER_VERSION } from '../search/bm25';
 import { SIDECAR_FORMAT } from '../sidecar/sidecar';
 import { MODEL_ID, MODEL_REVISION, EMBEDDING_DIM } from '../embedding/embedder';
+import { bindLiveModel, EMBEDDINGGEMMA_2, ML97_GBQ4 } from '../embedding/model-registry';
+import type { SeekSettings } from '../types/types';
 import { expectationFor, metaAccepts, chunkerSidecarCompatible, type SidecarMeta } from '../sidecar/sidecar-meta';
 
 describe('pluginIdentity', () => {
@@ -24,7 +26,18 @@ describe('pluginIdentity', () => {
             modelId: MODEL_ID,
             revision: MODEL_REVISION,
             dim: EMBEDDING_DIM,
+            promptVersion: 1,
         });
+    });
+
+    it('carries promptVersion=2 when EmbeddingGemma 2 is bound', () => {
+        try {
+            bindLiveModel({ embeddingModelKey: EMBEDDINGGEMMA_2.key } as SeekSettings);
+            expect(pluginIdentity().promptVersion).toBe(2);
+            expect(expectationFor().promptVersion).toBe(2);
+        } finally {
+            bindLiveModel({ embeddingModelKey: ML97_GBQ4.key } as SeekSettings);
+        }
     });
 });
 
@@ -50,6 +63,7 @@ describe('identityMatches (local dense-index gate)', () => {
             i => { i.revision = 'sha2'; },
             i => { i.revision = null; }, // pinned → track-main is a real model change
             i => { i.dim = 512; },
+            i => { i.promptVersion = 2; },
         ];
         for (const mutate of mutations) {
             const b = base();
@@ -58,11 +72,19 @@ describe('identityMatches (local dense-index gate)', () => {
         }
     });
 
+    it('treats omitted promptVersion as 1 so legacy Granite metas remain compatible', () => {
+        const legacy = base();
+        const explicitV1 = { ...base(), promptVersion: 1 };
+        expect(identityMatches(legacy, explicitV1)).toBe(true);
+    });
+
     it('isChunkerOnlyMismatch is true only for a stamped chunker bump with the same model', () => {
         const a = base();
         const b = base();
         b.chunkerVersion = 6;
         expect(isChunkerOnlyMismatch(a, b)).toBe(true);
+        // A promptVersion bump is NOT chunker-only — old Gemma title:none vectors must be re-embedded.
+        expect(isChunkerOnlyMismatch({ ...a, promptVersion: 1 }, { ...b, promptVersion: 2 })).toBe(false);
         b.modelId = 'repo/other';
         expect(isChunkerOnlyMismatch(a, b)).toBe(false);
         const unstamped = base();
@@ -86,14 +108,36 @@ describe('identityMatches (local dense-index gate)', () => {
 });
 
 describe('expectationFor (cross-device sidecar slice)', () => {
-    it('slices the four cross-device fields from an identity', () => {
+    it('slices the cross-device fields (including promptVersion) from an identity', () => {
         const id = pluginIdentity();
         expect(expectationFor(id)).toEqual({
             modelId: id.modelId,
             revision: id.revision,
             chunkerVersion: id.chunkerVersion,
             dim: id.dim,
+            promptVersion: id.promptVersion ?? 1,
         });
+    });
+
+    it('rejects a pre-v2 EmbeddingGemma 2 sidecar (missing promptVersion) on a v2 consumer', () => {
+        const gemmaExpect = {
+            modelId: EMBEDDINGGEMMA_2.repo,
+            revision: EMBEDDINGGEMMA_2.revision,
+            chunkerVersion: CHUNKER_VERSION,
+            dim: 768,
+            promptVersion: 2,
+        };
+        const oldGemmaMeta: SidecarMeta = {
+            format: SIDECAR_FORMAT,
+            modelId: EMBEDDINGGEMMA_2.repo,
+            revision: EMBEDDINGGEMMA_2.revision,
+            chunkerVersion: CHUNKER_VERSION,
+            dim: 768,
+            deviceId: 'devOld',
+            lastFullReindex: null,
+        };
+        expect(metaAccepts(oldGemmaMeta, gemmaExpect)).toBe(false);
+        expect(metaAccepts({ ...oldGemmaMeta, promptVersion: 2 }, gemmaExpect)).toBe(true);
     });
 
     it('defaults to the live plugin identity', () => {
@@ -297,5 +341,11 @@ describe('identityHealEligibility (in-place heal gate)', () => {
         const idx = { ...base, modelId: 'next-gen-model' } as MetaConfig;
         expect(identityHealEligibility(idx, { modelId: 'next-gen-model', dim: cur.dim })).toBe('eligible');
         expect(identityHealEligibility(idx, { modelId: cur.modelId, dim: cur.dim })).toBe('stale');
+    });
+
+    it('PROMPT-VERSION guard: unstamped pre-v2 Gemma 2 meta is stale on v2 live spec', () => {
+        const oldGemma = { ...base, embeddingDim: 768, modelId: EMBEDDINGGEMMA_2.repo } as MetaConfig;
+        expect(identityHealEligibility(oldGemma, { modelId: EMBEDDINGGEMMA_2.repo, dim: 768, promptVersion: 2 })).toBe('stale');
+        expect(identityHealEligibility(oldGemma, { modelId: EMBEDDINGGEMMA_2.repo, dim: 768, promptVersion: 1 })).toBe('eligible');
     });
 });

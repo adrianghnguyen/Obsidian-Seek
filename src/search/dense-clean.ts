@@ -45,6 +45,10 @@ const HTML_TAG_RE   = /<\/?[a-z][^>]*>/gi;         // <b> </b> <img …> -> ' '
 const THEMATIC_RE   = /^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm; // --- *** ___ rule
 const BARE_URL_RE   = /\bhttps?:\/\/[^\s)<>\]]+/gi;// a standalone URL run
 const AUTOLINK_RE   = /<(https?:\/\/[^>\s]+)>/gi;  // <https://…> — HTML_TAG_RE would eat it
+// EmbeddingGemma 2 multimodal special tokens: when textOnly:true nulls vision/audio
+// encoders, literal <|image|>/<|video|>/<|audio|> tokens in note prose or code fences
+// cause EmbeddingGemma2Model.forward to throw. Strip in prose and neutralize in fences.
+export const MULTIMODAL_TOKEN_RE = /<\|(image|video|audio)\|>/gi;
 
 // ![[…]] embed -> the text a reader sees. Alias wins; otherwise the target
 // basename (heading/block ref dropped), UNLESS the target is an image/asset, in
@@ -93,6 +97,7 @@ export function cleanDenseText(md: string): string {
         .replace(MD_IMAGE_RE,   (_m, alt: string) => alt.trim())
         .replace(WIKILINK_RE,   (_m, inner: string) => wikiDisplay(inner))
         .replace(MD_LINK_RE,    (_m, text: string) => text.trim())
+        .replace(MULTIMODAL_TOKEN_RE, ' ')
         .replace(HTML_TAG_RE,   ' ')
         .replace(BARE_URL_RE,   m => cleanUrl(m))
         .replace(THEMATIC_RE,   '')
@@ -111,7 +116,7 @@ export function cleanDenseText(md: string): string {
 export function cleanDenseBody(md: string): string {
     if (!md) return md;
     return parseAtoms(md)
-        .map(a => (a.type === 'fence' ? a.text : cleanDenseText(a.text)))
+        .map(a => (a.type === 'fence' ? a.text.replace(MULTIMODAL_TOKEN_RE, '< |$1| >') : cleanDenseText(a.text)))
         .filter(t => t.length > 0)
         .join('\n\n')
         .trim();

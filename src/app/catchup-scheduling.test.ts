@@ -13,6 +13,10 @@ import { Platform } from 'obsidian';
 import SeekPlugin from '../main';
 import { setEnergySaver } from '../embedding/platform';
 import { IndexDeltaTracker } from '../index/index-delta-view';
+import { bindLiveModel, EMBEDDINGGEMMA_2, ML97_GBQ4 } from '../embedding/model-registry';
+import { CHUNKER_VERSION } from '../index/chunker';
+import { DB_VERSION } from '../index/index-store';
+import type { SeekSettings } from '../types/types';
 
 type SchedulerWindow = typeof globalThis & {
     scheduler?: { yield: () => Promise<void> };
@@ -234,5 +238,83 @@ describe('applyPostBootIndexScheduling coverage resume', () => {
         h.plugin.applyPostBootIndexScheduling();
         expect(abortInflightSessionWork).toHaveBeenCalledWith('stale-hydrate');
         expect(h.scheduleIndexBuild).toHaveBeenCalledWith('catchup');
+    });
+
+    it('stands down and clears boot decision when degradedReason is version on a non-empty index (Trap 4)', () => {
+        const refreshIndexStatusBar = vi.fn();
+        const h = bootHarness({
+            degradedReason: 'version',
+            indexBootDecisionPending: true,
+            refreshIndexStatusBar,
+        });
+        h.plugin.applyPostBootIndexScheduling();
+        expect(h.scheduleIndexBuild).not.toHaveBeenCalled();
+        expect(h.plugin.indexBootDecisionPending).toBe(false);
+        expect(refreshIndexStatusBar).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('EmbeddingGemma 2 promptVersion upgrade drift & standalone reindex guards (Traps 2c, 3b, 6)', () => {
+    afterEach(() => {
+        bindLiveModel({ embeddingModelKey: ML97_GBQ4.key } as SeekSettings);
+    });
+
+    it('warnOnModelIndexDrift flags promptVersion 1 → 2 mismatch even when modelId matches (Trap 2c)', async () => {
+        bindLiveModel({ embeddingModelKey: EMBEDDINGGEMMA_2.key } as SeekSettings);
+        const appendError = vi.fn().mockResolvedValue(undefined);
+        const plugin = Object.create(SeekPlugin.prototype) as Record<string, unknown> & {
+            warnOnModelIndexDrift(): Promise<void>;
+        };
+        Object.assign(plugin, {
+            modelDriftWarned: false,
+            indexHealth: 'healthy',
+            degradedReason: null,
+            embedder: { modelId: EMBEDDINGGEMMA_2.repo },
+            store: {
+                getMeta: async () => ({
+                    embeddingDim: 768,
+                    lastIndexedAt: '2026-10-10T00:00:00Z',
+                    schemaVersion: DB_VERSION,
+                    modelId: EMBEDDINGGEMMA_2.repo,
+                    revision: EMBEDDINGGEMMA_2.revision,
+                    chunkerVersion: CHUNKER_VERSION,
+                    // promptVersion omitted → 1 vs live 2
+                }),
+            },
+            logger: { appendError },
+        });
+
+        await plugin.warnOnModelIndexDrift();
+        expect(plugin.modelDriftWarned).toBe(true);
+        expect(plugin.indexHealth).toBe('degraded');
+        expect(plugin.degradedReason).toBe('version');
+        expect(appendError).toHaveBeenCalledWith('model-index-drift', expect.any(Error));
+        const err = appendError.mock.calls[0][1] as Error;
+        expect(err.message).toContain('pv=1');
+        expect(err.message).toContain('pv=2');
+    });
+
+    it('allows user-confirmed full reindex on a standalone version-stale desktop even when fleet resolved consumer (Trap 3b)', () => {
+        Platform.isMobile = false;
+        Platform.isDesktop = true;
+        const plugin = Object.create(SeekPlugin.prototype) as Record<string, unknown> & {
+            canOverrideFleetForVersionStaleReindex(
+                fleet: { roleSetting: string; matchingPeerPresent: boolean; anyPeerPresent: boolean },
+                skipConfirm: boolean,
+            ): boolean;
+        };
+        Object.assign(plugin, { degradedReason: 'version' });
+
+        const standalone = { roleSetting: 'auto', matchingPeerPresent: false, anyPeerPresent: false };
+        // User-confirmed standalone desktop version-stale recovery is allowed.
+        expect(plugin.canOverrideFleetForVersionStaleReindex(standalone, false)).toBe(true);
+        // Automatic cold-build (skipConfirm: true) still respects consumer lock.
+        expect(plugin.canOverrideFleetForVersionStaleReindex(standalone, true)).toBe(false);
+        // Any peer present or explicit consumer setting still respects fleet lock.
+        expect(plugin.canOverrideFleetForVersionStaleReindex({ ...standalone, anyPeerPresent: true }, false)).toBe(false);
+        expect(plugin.canOverrideFleetForVersionStaleReindex({ ...standalone, roleSetting: 'consumer' }, false)).toBe(false);
+        // Mobile never overrides.
+        Platform.isMobile = true;
+        expect(plugin.canOverrideFleetForVersionStaleReindex(standalone, false)).toBe(false);
     });
 });

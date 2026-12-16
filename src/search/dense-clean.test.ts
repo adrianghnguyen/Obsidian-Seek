@@ -115,6 +115,23 @@ describe('cleanDenseBody — fence-aware', () => {
     it('drops a paragraph that cleans to nothing', () => {
         expect(cleanDenseBody('![[cover.jpg]]\n\nreal text')).toBe('real text');
     });
+
+    it('strips or escapes Gemma multimodal special tokens in prose and fenced code', () => {
+        const prose = 'before <|image|> middle <|video|> and <|audio|> after';
+        const cleanedProse = cleanDenseText(prose);
+        expect(cleanedProse).not.toContain('<|image|>');
+        expect(cleanedProse).not.toContain('<|video|>');
+        expect(cleanedProse).not.toContain('<|audio|>');
+        expect(cleanedProse).toContain('before');
+        expect(cleanedProse).toContain('after');
+
+        const withFence = 'intro <|image|>\n\n```python\nprompt = "<|image|> <|audio|> <|video|>"\n```';
+        const cleanedBody = cleanDenseBody(withFence);
+        expect(cleanedBody).not.toContain('<|image|>');
+        expect(cleanedBody).not.toContain('<|video|>');
+        expect(cleanedBody).not.toContain('<|audio|>');
+        expect(cleanedBody).toContain('```python');
+    });
 });
 
 // v10 lexical reclamation: extractLinkTerms must capture EXACTLY what

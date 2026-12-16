@@ -59,6 +59,15 @@ export interface ModelSpec {
     // a wrong prefix silently degrades ranking.
     queryPrefix: string;
     documentPrefix: string;
+    // Prompt-template revision for index / sidecar identity gating. Omitted (or 1)
+    // preserves backward compatibility with existing indexes; bumping (e.g. 2 when
+    // EmbeddingGemma 2 moved from `title: none` to dynamic `title: <title>`) forces
+    // a clean re-embed and refuses stale sidecars without disturbing other models.
+    promptVersion?: number;
+    // Maximum total tokens (batchSize × seqBucket) per WebGPU forward pass.
+    // EmbeddingGemma 2 ONNX/WebGPU kernels hit a GPU dispatch limit above ~2,700
+    // tokens/batch; capping at 2560 keeps warmup and runtime batches safely under it.
+    maxWebgpuBatchTokens?: number;
     // When true, the load nulls vision_config and audio_config so transformers.js
     // does not fetch those encoders. Seek indexes note text.
     textOnly: boolean;
@@ -121,6 +130,8 @@ export const EMBEDDINGGEMMA_2: ModelSpec = {
     pooling: 'mean',
     queryPrefix: 'task: search result | query: ',
     documentPrefix: 'title: none | text: ',
+    promptVersion: 2,
+    maxWebgpuBatchTokens: 2560,
     textOnly: true,
     approxDownloadMB: 175,
 };
@@ -210,9 +221,33 @@ export function formatQueryText(text: string, spec: ModelSpec = currentModelSpec
     return prefix + text;
 }
 
-export function formatDocumentText(text: string, spec: ModelSpec = currentModelSpec()): string {
+// Matches any already-formatted EmbeddingGemma document prompt (`title: ... | text: `),
+// including both dynamic titles and the `title: none` fallback, so retries or
+// pre-formatted strings can never double-prefix.
+const GEMMA_DOCUMENT_PROMPT_RE = /^title: [^\n]* \| text: /;
+
+function sanitizePromptTitle(title: string): string {
+    return title
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\s*\|\s*/g, ' — ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+export function formatDocumentText(
+    text: string,
+    spec: ModelSpec = currentModelSpec(),
+    title?: string,
+): string {
     const prefix = spec.documentPrefix;
-    if (!prefix || text.startsWith(prefix)) return text;
+    if (!prefix) return text;
+    if (prefix.startsWith('title: none | text: ')) {
+        if (GEMMA_DOCUMENT_PROMPT_RE.test(text)) return text;
+        const cleanTitle = title ? sanitizePromptTitle(title) : '';
+        if (cleanTitle) return `title: ${cleanTitle} | text: ${text}`;
+        return prefix + text;
+    }
+    if (text.startsWith(prefix)) return text;
     return prefix + text;
 }
 

@@ -133,6 +133,30 @@ describe('titleMatchBoost — token coverage (precision-scaled)', () => {
         const out = titleMatchBoost('coop co op', [chunk('Notes/Co-op.md')], B);
         expect(out[0]).toBeCloseTo(B, 10);
     });
+
+    it('graded partial-title boost: [note title] + [context word] keeps partial affinity strictly below full match', () => {
+        // Adding 1 context word beyond the note title must not cliff from +B to 0.
+        const full = titleMatchBoost('eames project', [chunk('Notes/Eames Project.md')], B)[0];
+        const withContext = titleMatchBoost('eames project roadmap', [chunk('Notes/Eames Project.md')], B)[0];
+        expect(withContext).toBeGreaterThan(0);
+        expect(withContext).toBeLessThan(full);
+        // Must stay strictly below TITLE_NAV_COVERAGE_MIN (0.5 * B) so context queries jump to section, not top.
+        expect(withContext).toBeLessThan(B * 0.5);
+    });
+
+    it('graded partial-title boost works for 1-word title/alias + context word and >=2-token partial title overlap', () => {
+        const oneWordTitle = titleMatchBoost('memgraph cypher query', [chunk('Clippings/MemGraph.md')], B)[0];
+        expect(oneWordTitle).toBeGreaterThan(0);
+        expect(oneWordTitle).toBeLessThan(B * 0.5);
+
+        const aliasWithContext = titleMatchBoost('adr database choice', [chunk('Notes/Architecture Decision Record.md', ['ADR'])], B)[0];
+        expect(aliasWithContext).toBeGreaterThan(0);
+        expect(aliasWithContext).toBeLessThan(B * 0.5);
+
+        const multiOverlap = titleMatchBoost('spreedly billing reconciliation', [chunk('Spreedly/Billing customers at Spreedly.md')], B)[0];
+        expect(multiOverlap).toBeGreaterThan(0);
+        expect(multiOverlap).toBeLessThan(B * 0.5);
+    });
 });
 
 describe('matchTitleAlias — per-note alias match for result UI', () => {

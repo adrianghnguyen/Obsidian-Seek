@@ -67,7 +67,12 @@
 
 import type { Chunk } from '../types/types';
 import { chunkIdFor } from './chunker';
-import { parseAtoms, type Atom } from './atoms';
+import { parseAtoms, normalizeNewlines, type Atom } from './atoms';
+import { currentModelSpec, formatDocumentText, type ModelSpec } from '../embedding/model-registry';
+import { extractNoteName, depluralize } from '../search/bm25-text';
+import { seekTokenize } from '../search/tokenize';
+import { toDisplayForm } from '../search/prop-normalize';
+import { ASSET_EXT_RE, MULTIMODAL_TOKEN_RE } from '../search/dense-clean';
 
 // Batch token counter — exact counts, specials included, same tokenizer the
 // forward pass uses. In production this is LocalEmbedder.tokenCounts (iframe
@@ -246,25 +251,193 @@ const OVERLAP_FRACTION = 0.15;
 // is enforced unconditionally by the verify loop downstream).
 const OVERLAP_JOIN_SLACK = 4;
 
+const GEMMA_ALIAS_MAX_COUNT = 10;
+const GEMMA_ALIAS_MAX_WORDS = 40;
+const GEMMA_DESC_MAX_WORDS = 48;
+const GEMMA_INERT_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|-?\d+(?:\.\d+)?|true|false|yes|no|on|off|null)$/i;
+const GEMMA_URL_RE = /https?:\/\//i;
+const GEMMA_NUM_TOK_RE = /^[+-]?\d+(?:\.\d+)?$/;
+
+function canonicalTokens(s: string): string[] {
+    return seekTokenize(s, { derived: false }).map(w => depluralize(w.toLowerCase()));
+}
+
+function isGemmaNoiseValue(v: string): boolean {
+    if (!v || GEMMA_INERT_RE.test(v) || GEMMA_URL_RE.test(v) || ASSET_EXT_RE.test(v)) return true;
+    const toks = v.split(/[,\s]+/).filter(Boolean);
+    return toks.length >= 2 && toks.every(x => GEMMA_NUM_TOK_RE.test(x));
+}
+
+function lookupPropCI(props: Record<string, string | string[]> | undefined, key: string): string | string[] | undefined {
+    if (!props) return undefined;
+    if (key in props) return props[key];
+    const target = key.toLowerCase();
+    for (const [k, v] of Object.entries(props)) {
+        if (k.toLowerCase() === target) return v;
+    }
+    return undefined;
+}
+
+function fallbackTitleAliases(title: string): string[] {
+    let head = title;
+    if (head.includes(' > ')) head = head.split(' > ')[0];
+    const parts = head.split(' | ');
+    return parts.length > 1 ? parts.slice(1).map(s => s.trim()).filter(Boolean) : [];
+}
+
+function buildGemmaTitle(c: Chunk): string {
+    const baseTitle = extractNoteName(c);
+    const headings = (c.heading_path ?? []).map(h => h.trim()).filter(Boolean);
+    let segments: string[];
+    if (headings.length === 0) {
+        segments = baseTitle ? [baseTitle] : [];
+    } else {
+        const h0 = headings[0];
+        const baseToks = canonicalTokens(baseTitle);
+        const h0TokSet = new Set(canonicalTokens(h0));
+        const h0SubsumesBase = baseTitle.length > 0 && (
+            h0.toLowerCase() === baseTitle.toLowerCase()
+            || (baseToks.length > 0 && baseToks.every(t => h0TokSet.has(t)))
+        );
+        segments = h0SubsumesBase ? [h0] : (baseTitle ? [baseTitle, h0] : [h0]);
+        for (let i = 1; i < headings.length; i++) {
+            const h = headings[i];
+            if (h.toLowerCase() !== segments[segments.length - 1]?.toLowerCase()) {
+                segments.push(h);
+            }
+        }
+    }
+    return segments.join(' — ').replace(MULTIMODAL_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+interface EmbedComposition {
+    head: string;
+    tail: string;
+    compose: (content: string) => string;
+}
+
+function composeGemmaEmbedParts(c: Chunk, spec: ModelSpec): EmbedComposition {
+    const cleanTitle = buildGemmaTitle(c);
+    const coveredToks = new Set<string>(canonicalTokens(cleanTitle));
+    const headerLines: string[] = [];
+
+    // 1. Concise deduped aliases (excluding title/H1 duplicates, capped to protect body budget).
+    const rawAliases = (c.metadata?.aliases?.length ? c.metadata.aliases : fallbackTitleAliases(c.title));
+    const seenAliasLower = new Set<string>();
+    const keptAliases: string[] = [];
+    let aliasWords = 0;
+    for (const raw of rawAliases) {
+        const a = String(raw).replace(MULTIMODAL_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
+        if (!a) continue;
+        const lower = a.toLowerCase();
+        if (seenAliasLower.has(lower)) continue;
+        const toks = canonicalTokens(a);
+        if (toks.length > 0 && toks.every(t => coveredToks.has(t))) continue;
+        const words = a.split(/\s+/).length;
+        if (keptAliases.length >= GEMMA_ALIAS_MAX_COUNT) break;
+        if (keptAliases.length > 0 && aliasWords + words > GEMMA_ALIAS_MAX_WORDS) continue;
+        keptAliases.push(a);
+        seenAliasLower.add(lower);
+        aliasWords += words;
+        for (const t of toks) coveredToks.add(t);
+    }
+    if (keptAliases.length > 0) {
+        headerLines.push(`Also known as: ${keptAliases.join(', ')}.`);
+    }
+
+    // 2. Clean labeled Description.
+    const props = c.metadata?.properties;
+    const rawDesc = lookupPropCI(props, 'description');
+    if (rawDesc !== undefined) {
+        const descRaw = Array.isArray(rawDesc) ? rawDesc.join(' ') : String(rawDesc);
+        let desc = toDisplayForm(descRaw).replace(MULTIMODAL_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
+        if (desc && !isGemmaNoiseValue(desc)) {
+            const words = desc.split(/\s+/);
+            if (words.length > GEMMA_DESC_MAX_WORDS) desc = words.slice(0, GEMMA_DESC_MAX_WORDS).join(' ');
+            headerLines.push(`Description: ${desc}`);
+            for (const t of canonicalTokens(desc)) coveredToks.add(t);
+        }
+    }
+
+    // 3. Clean labeled Topics (from topics/topic + categories/category).
+    const topicVals: string[] = [];
+    const seenTopicLower = new Set<string>();
+    for (const key of ['topics', 'topic', 'categories', 'category']) {
+        const raw = lookupPropCI(props, key);
+        if (raw === undefined) continue;
+        const items = Array.isArray(raw) ? raw : [raw];
+        for (const item of items) {
+            const v = toDisplayForm(String(item)).replace(MULTIMODAL_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
+            if (!v || isGemmaNoiseValue(v)) continue;
+            const lower = v.toLowerCase();
+            if (seenTopicLower.has(lower)) continue;
+            const toks = canonicalTokens(v);
+            if (toks.length > 0 && toks.every(t => coveredToks.has(t))) continue;
+            topicVals.push(v);
+            seenTopicLower.add(lower);
+            for (const t of toks) coveredToks.add(t);
+        }
+    }
+    if (topicVals.length > 0) {
+        headerLines.push(`Topics: ${topicVals.join(', ')}.`);
+    }
+
+    // 4. Preserve remaining novel denseSuffix tokens (tags, author, subtitle, location, custom props)
+    // without duplicating title, aliases, description, or topics already emitted above.
+    let remainingSuffix = '';
+    if (c.denseSuffix) {
+        const novelWords: string[] = [];
+        for (const w of c.denseSuffix.replace(MULTIMODAL_TOKEN_RE, ' ').split(/\s+/).filter(Boolean)) {
+            const toks = canonicalTokens(w);
+            if (toks.length > 0 && toks.every(t => coveredToks.has(t))) continue;
+            novelWords.push(w);
+            for (const t of toks) coveredToks.add(t);
+        }
+        remainingSuffix = novelWords.join(' ');
+    }
+
+    const promptHead = formatDocumentText('', spec, cleanTitle);
+    const metaHeader = headerLines.join('\n');
+    const head = metaHeader ? `${promptHead}${metaHeader}\n\n` : promptHead;
+    const tail = remainingSuffix ? `\n\n${remainingSuffix}` : '';
+    return {
+        head,
+        tail,
+        compose: (content: string) => {
+            const safeContent = content.replace(MULTIMODAL_TOKEN_RE, ' ');
+            const full = safeContent
+                ? `${head}${safeContent}${tail}`
+                : `${promptHead}${[metaHeader, remainingSuffix].filter(Boolean).join('\n\n')}`;
+            return collapsePadding(full).slice(0, TOKEN_BUDGET * MAX_COLLAPSED_CHARS_PER_TOKEN);
+        },
+    };
+}
+
+function buildEmbedComposition(c: Chunk, spec: ModelSpec): EmbedComposition {
+    if (spec.documentPrefix.startsWith('title: none | text: ')) {
+        return composeGemmaEmbedParts(c, spec);
+    }
+    const prefix = spec.documentPrefix || '';
+    const head = `${prefix}${c.title}\n\n`;
+    const tail = c.denseSuffix ? `\n\n${c.denseSuffix}` : '';
+    return {
+        head,
+        tail,
+        compose: (content: string) => {
+            const full = `${head}${content}${tail}`;
+            return collapsePadding(full).slice(0, TOKEN_BUDGET * MAX_COLLAPSED_CHARS_PER_TOKEN);
+        },
+    };
+}
+
 // THE embed-input composition. search.ts routing and the doc side of the
-// query path both assume this exact `title\n\ncontent` shape — compose it in
-// one place so the counted text and the embedded text can never drift.
-export function embedInput(c: Chunk): string {
-    const base = `${c.title}\n\n${c.content}`;
-    // Note-level frontmatter values, dense-channel only (chunker.ts
-    // buildDenseSuffix). Appended LAST so it folds into chunk_id identically
-    // (chunkIdFor's tail) and is what splitChunk reserves budget for. Absent on
-    // notes with no qualifying values → the bare `title\n\ncontent` as before.
-    const full = c.denseSuffix ? `${base}\n\n${c.denseSuffix}` : base;
-    // Collapse + hard char cap (issue #4 defenses, header comment). The cap is
-    // lossless for the dense channel: post-collapse, 512 tokens always lie
-    // inside the first TOKEN_BUDGET × MAX_COLLAPSED_CHARS_PER_TOKEN chars, so
-    // only content already past the truncation point can be cut. It is only
-    // reachable for overBudget escapes — any part the verify loop emitted
-    // ≤ budget is under the cap, so its counted and embedded bytes stay
-    // identical. Carry-over keys (search.ts F13) call this same function on
-    // both the harvest and lookup sides within one build, so keys agree.
-    return collapsePadding(full).slice(0, TOKEN_BUDGET * MAX_COLLAPSED_CHARS_PER_TOKEN);
+// query path both assume this single source of truth — compose it in one
+// place so the counted text and the embedded text can never drift.
+// Granite (!spec.documentPrefix) keeps the exact `title\n\ncontent[\n\nsuffix]`
+// shape; EmbeddingGemma 2 produces native `title: <cleanTitle> | text: ...`
+// with deduped concise aliases and clean labeled metadata.
+export function embedInput(c: Chunk, spec: ModelSpec = currentModelSpec()): string {
+    return buildEmbedComposition(c, spec).compose(c.content);
 }
 
 export interface TokenBudgetResult {
@@ -284,11 +457,12 @@ export async function enforceTokenBudget(
     chunks: Chunk[],
     countTokens: CountTokens,
     budget = TOKEN_BUDGET,
+    spec: ModelSpec = currentModelSpec(),
 ): Promise<TokenBudgetResult> {
     // Single choke point for the issue-#4 defenses: every count below — here
     // and throughout splitChunk — goes through the collapsed, gated counter.
     countTokens = gatedCounter(countTokens, budget);
-    const counts = chunks.length ? await countTokens(chunks.map(embedInput)) : [];
+    const counts = chunks.length ? await countTokens(chunks.map(c => embedInput(c, spec))) : [];
     const outChunks: Chunk[] = [];
     const outCounts: number[] = [];
     let splits = 0;
@@ -301,7 +475,7 @@ export async function enforceTokenBudget(
             continue;
         }
         splits++;
-        const r = await splitChunk(chunks[i], counts[i], countTokens, budget);
+        const r = await splitChunk(chunks[i], counts[i], countTokens, budget, spec);
         overBudget += r.overBudget;
         outChunks.push(...r.parts);
         outCounts.push(...r.counts);
@@ -315,25 +489,45 @@ interface SplitResult {
     overBudget: number;
 }
 
+interface TrackedAtom extends Atom {
+    // 0-based inclusive line offsets within the parent chunk's normalized content.
+    startOff: number;
+    endOff: number;
+}
+
+function trackAtoms(content: string): { atoms: TrackedAtom[]; totalLines: number } {
+    const contentLines = normalizeNewlines(content).split('\n');
+    const raw = parseAtoms(content);
+    const atoms: TrackedAtom[] = [];
+    let cursor = 0;
+    for (const a of raw) {
+        const aLines = a.text.split('\n');
+        const firstTrim = aLines[0].trim();
+        let pos = cursor;
+        while (pos < contentLines.length && contentLines[pos].trim() !== firstTrim) pos++;
+        if (pos >= contentLines.length) pos = Math.min(cursor, Math.max(0, contentLines.length - 1));
+        const startOff = pos;
+        const endOff = Math.min(Math.max(0, contentLines.length - 1), pos + aLines.length - 1);
+        atoms.push({ ...a, startOff, endOff });
+        cursor = endOff + 1;
+    }
+    return { atoms, totalLines: contentLines.length };
+}
+
 async function splitChunk(
     chunk: Chunk,
     originalCount: number,
     countTokens: CountTokens,
     budget: number,
+    spec: ModelSpec = currentModelSpec(),
 ): Promise<SplitResult> {
-    // Title overhead: tokens the title contributes to EVERY part's input.
-    // Counted on `title\n\n` alone; the ±1-2-token BPE boundary slack vs the
-    // composed input is absorbed by the verify loop below.
-    const [titleCount] = await countTokens([`${chunk.title}\n\n`]);
-    // The dense suffix (note-level frontmatter) is appended to EVERY part's embed
-    // input (embedInput), so reserve it in the content budget too. Without this a
-    // part packed up to the cap would have its suffix truncated off (it's last),
-    // silently dropping the injection on rich/multi-chunk notes — but the ship
-    // decision is ungated/all-chunks, so the suffix must survive on every part.
-    // Counted on the bare `\n\n${suffix}` tail; the ±1-token BPE join slack is
-    // absorbed by the verify loop below (which recounts the full composed input).
-    const suffixTail = chunk.denseSuffix ? `\n\n${chunk.denseSuffix}` : '';
-    const [suffixCount] = suffixTail ? await countTokens([suffixTail]) : [0];
+    const comp = buildEmbedComposition(chunk, spec);
+    // Overhead: tokens the prompt/title/metadata header + trailing suffix
+    // contribute to EVERY part's input. Counted separately; any ±1-2-token BPE
+    // join slack is absorbed by the verify loop below (which recounts the full
+    // composed input via comp.compose).
+    const [titleCount] = await countTokens([comp.head]);
+    const [suffixCount] = comp.tail ? await countTokens([comp.tail]) : [0];
     const overhead = titleCount + suffixCount;
     const contentBudget = budget - overhead;
     if (contentBudget < MIN_CONTENT_BUDGET) {
@@ -344,12 +538,13 @@ async function splitChunk(
     }
 
     // Units = atoms (WS3): paragraphs at blank lines; fences, tables and
-    // callouts WHOLE. Any single atom over the content budget splits
-    // structure-aware (splitAtom) before packing.
-    let units: Atom[] = parseAtoms(chunk.content);
+    // callouts WHOLE. Track per-atom line offsets so split parts get accurate
+    // start_line/end_line coordinates without altering chunk_id.
+    const { atoms: tracked, totalLines } = trackAtoms(chunk.content);
+    let units: TrackedAtom[] = tracked;
     {
         const unitCounts = await countTokens(units.map(u => u.text));
-        const expanded: Atom[] = [];
+        const expanded: TrackedAtom[] = [];
         for (let i = 0; i < units.length; i++) {
             if (unitCounts[i] <= contentBudget) expanded.push(units[i]);
             else expanded.push(...await splitAtom(units[i], countTokens, contentBudget));
@@ -364,23 +559,13 @@ async function splitChunk(
     // almost never demotes.
     const unitCounts = await countTokens(units.map(u => u.text));
     const overlapCap = Math.round(contentBudget * OVERLAP_FRACTION);
-    const groups: Atom[][] = [];
-    let cur: Atom[] = [];
+    const groups: TrackedAtom[][] = [];
+    let cur: TrackedAtom[] = [];
     let curCounts: number[] = [];
     let curSum = 0;
     for (let i = 0; i < units.length; i++) {
         if (cur.length && overhead + curSum + unitCounts[i] > budget) {
             groups.push(cur);
-            // Within-section overlap: seed the next group with the trailing
-            // paragraph atoms of the one just closed. Bounded by overlapCap AND
-            // by the room left beside the atom that triggered the break (minus a
-            // join-slack margin), so under realistic BPE join costs seed + first
-            // fresh atom stays under budget and the verify loop won't demote it.
-            // A negative room (the triggering atom already (nearly) fills the
-            // window) makes the limit ≤ 0 → overlapSeed returns empty → no
-            // overlap. The seed atoms are duplicated (still owned by the closed
-            // group); every original atom keeps exactly one "home" group and `i`
-            // advances each iteration, so coverage and termination are unchanged.
             const room = budget - overhead - unitCounts[i] - OVERLAP_JOIN_SLACK;
             const seed = overlapSeed(cur, curCounts, Math.min(overlapCap, room));
             cur = seed.atoms;
@@ -398,14 +583,14 @@ async function splitChunk(
     // terminates). Over budget with 1 unit (estimator slack at the boundary)
     // → structure-aware split, tighter; if it can't shrink, accept + count
     // overBudget.
-    const finalGroups: Atom[][] = [];
+    const finalGroups: TrackedAtom[][] = [];
     const finalCounts: number[] = [];
     let overBudget = 0;
     for (const g of groups) {
-        const work: Atom[][] = [g];
+        const work: TrackedAtom[][] = [g];
         while (work.length) {
             const grp = work.shift()!;
-            const [c] = await countTokens([`${chunk.title}\n\n${joinAtoms(grp)}${suffixTail}`]);
+            const [c] = await countTokens([comp.compose(joinAtoms(grp))]);
             if (c <= budget) {
                 finalGroups.push(grp);
                 finalCounts.push(c);
@@ -429,13 +614,33 @@ async function splitChunk(
 
     // Materialize parts. Same title (embedded/BM25-boosted/hashed), fresh
     // path-salted chunk_id per distinct content, display-only part numbering
-    // — never in `title`. Line attribution stays the parent's range.
+    // — never in `title`. Compute accurate per-part start_line/end_line from
+    // tracked atom offsets (chunkIdFor does not hash line numbers).
     const displayBase = chunk.displayTitle ?? chunk.title;
+    const canMapLines = finalGroups.length > 1 && totalLines > 1 && chunk.end_line > chunk.start_line;
+    const mapOff = (off: number): number => {
+        const clamped = Math.max(0, Math.min(totalLines - 1, off));
+        return chunk.start_line + Math.round((clamped / (totalLines - 1)) * (chunk.end_line - chunk.start_line));
+    };
     const parts = finalGroups.map((g, gi): Chunk => {
         const content = joinAtoms(g);
+        let startLine = chunk.start_line;
+        let endLine = chunk.end_line;
+        if (canMapLines && g.length > 0) {
+            let minOff = g[0].startOff;
+            let maxOff = g[0].endOff;
+            for (let k = 1; k < g.length; k++) {
+                if (g[k].startOff < minOff) minOff = g[k].startOff;
+                if (g[k].endOff > maxOff) maxOff = g[k].endOff;
+            }
+            startLine = mapOff(minOff);
+            endLine = Math.max(startLine, mapOff(maxOff));
+        }
         const part: Chunk = {
             ...chunk,
             content,
+            start_line: startLine,
+            end_line: endLine,
             // `...chunk` already carried denseSuffix onto the part, so embedInput
             // appends it — the id must include it too (4th arg) to stay == bytes.
             chunk_id: chunkIdFor(chunk.note_path, chunk.title, content, chunk.denseSuffix),
@@ -457,12 +662,12 @@ function joinAtoms(atoms: Atom[]): string {
 // that would breach `limit`. `limit` ≤ 0 → empty (no room beside the breaking
 // atom). A hard-split blob piece is type 'paragraph' but ~budget-sized, so the
 // limit, not the type guard, keeps it out. Exported for direct guard tests.
-export function overlapSeed(
-    group: Atom[],
+export function overlapSeed<T extends Atom>(
+    group: T[],
     counts: number[],
     limit: number,
-): { atoms: Atom[]; counts: number[]; sum: number } {
-    const atoms: Atom[] = [];
+): { atoms: T[]; counts: number[]; sum: number } {
+    const atoms: T[] = [];
     const outCounts: number[] = [];
     let sum = 0;
     for (let k = group.length - 1; k >= 0; k--) {
@@ -481,19 +686,37 @@ export function overlapSeed(
 // for every type: pieces strictly shrink (fewer lines / shorter text) or the
 // single-piece return ends the recursion.
 async function splitAtom(
-    atom: Atom,
+    atom: TrackedAtom,
     countTokens: CountTokens,
     maxTokens: number,
-): Promise<Atom[]> {
+): Promise<TrackedAtom[]> {
     switch (atom.type) {
         case 'fence': return splitFenceAtom(atom, countTokens, maxTokens);
         case 'table': return splitTableAtom(atom, countTokens, maxTokens);
         case 'callout': return splitLinesAtom(atom, countTokens, maxTokens);
         default: {
             const pieces = await hardSplitByTokens(atom.text, countTokens, maxTokens);
-            return pieces.map((text): Atom => ({ type: 'paragraph', text }));
+            if (pieces.length <= 1) return [atom];
+            const span = atom.endOff - atom.startOff;
+            return pieces.map((text, idx): TrackedAtom => {
+                const startOff = span > 0
+                    ? atom.startOff + Math.floor((idx / pieces.length) * (span + 1))
+                    : atom.startOff;
+                const endOff = span > 0
+                    ? (idx === pieces.length - 1
+                        ? atom.endOff
+                        : Math.max(startOff, atom.startOff + Math.floor(((idx + 1) / pieces.length) * (span + 1)) - 1))
+                    : atom.endOff;
+                return { type: 'paragraph', text, startOff, endOff };
+            });
         }
     }
+}
+
+interface LineGroup {
+    lines: string[];
+    startIdx: number;
+    endIdx: number;
 }
 
 // Fence-reopen split (decision of record, plan §WS3): an oversize fence
@@ -503,10 +726,10 @@ async function splitAtom(
 // fence's pieces all get closed; that normalization is the price of every
 // piece being a valid, renderable fence.
 async function splitFenceAtom(
-    atom: Atom,
+    atom: TrackedAtom,
     countTokens: CountTokens,
     maxTokens: number,
-): Promise<Atom[]> {
+): Promise<TrackedAtom[]> {
     const lines = atom.text.split('\n');
     const opening = lines[0];
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(opening)![1];
@@ -522,19 +745,22 @@ async function splitFenceAtom(
 
     const groups = await packLines(body, countTokens, lineBudget);
     if (groups.length <= 1) return [atom];
-    return groups.map((g): Atom => ({
+    const bodyBase = atom.startOff + 1;
+    return groups.map((g, idx): TrackedAtom => ({
         type: 'fence',
-        text: `${opening}\n${g.join('\n')}\n${marker}`,
+        text: `${opening}\n${g.lines.join('\n')}\n${marker}`,
+        startOff: idx === 0 ? atom.startOff : Math.min(atom.endOff, bodyBase + g.startIdx),
+        endOff: idx === groups.length - 1 ? atom.endOff : Math.min(atom.endOff, bodyBase + g.endIdx),
     }));
 }
 
 // Table split: pieces at ROW boundaries, header + delimiter rows repeated on
 // every piece so each stays a valid, self-describing GFM table.
 async function splitTableAtom(
-    atom: Atom,
+    atom: TrackedAtom,
     countTokens: CountTokens,
     maxTokens: number,
-): Promise<Atom[]> {
+): Promise<TrackedAtom[]> {
     const lines = atom.text.split('\n');
     if (lines.length <= 3) return [atom]; // header + delim + ≤1 row
     const header = lines.slice(0, 2);
@@ -546,9 +772,12 @@ async function splitTableAtom(
 
     const groups = await packLines(rows, countTokens, rowBudget);
     if (groups.length <= 1) return [atom];
-    return groups.map((g): Atom => ({
+    const rowsBase = atom.startOff + 2;
+    return groups.map((g, idx): TrackedAtom => ({
         type: 'table',
-        text: [...header, ...g].join('\n'),
+        text: [...header, ...g.lines].join('\n'),
+        startOff: idx === 0 ? atom.startOff : Math.min(atom.endOff, rowsBase + g.startIdx),
+        endOff: idx === groups.length - 1 ? atom.endOff : Math.min(atom.endOff, rowsBase + g.endIdx),
     }));
 }
 
@@ -556,49 +785,61 @@ async function splitTableAtom(
 // still a run of ">" lines (a valid blockquote); only the first carries the
 // [!type] marker — acceptable, the type line is presentation not content.
 async function splitLinesAtom(
-    atom: Atom,
+    atom: TrackedAtom,
     countTokens: CountTokens,
     maxTokens: number,
-): Promise<Atom[]> {
+): Promise<TrackedAtom[]> {
     const lines = atom.text.split('\n');
     if (lines.length <= 1) return [atom];
     const groups = await packLines(lines, countTokens, maxTokens);
     if (groups.length <= 1) return [atom];
-    return groups.map((g): Atom => ({ type: atom.type, text: g.join('\n') }));
+    return groups.map((g, idx): TrackedAtom => ({
+        type: atom.type,
+        text: g.lines.join('\n'),
+        startOff: idx === 0 ? atom.startOff : Math.min(atom.endOff, atom.startOff + g.startIdx),
+        endOff: idx === groups.length - 1 ? atom.endOff : Math.min(atom.endOff, atom.startOff + g.endIdx),
+    }));
 }
 
 // Greedy line packer shared by the structural splitters. A single line over
 // the budget goes through hardSplitByTokens (degenerate but bounded — the
-// JWT-blob class); its pieces ride as pseudo-lines.
+// JWT-blob class); its pieces ride as pseudo-lines preserving their source idx.
 async function packLines(
     lines: string[],
     countTokens: CountTokens,
     budget: number,
-): Promise<string[][]> {
-    let work = lines;
+): Promise<LineGroup[]> {
+    let work: Array<{ text: string; srcIdx: number }> = lines.map((text, srcIdx) => ({ text, srcIdx }));
     {
-        const counts = await countTokens(work);
-        const expanded: string[] = [];
+        const counts = await countTokens(work.map(w => w.text));
+        const expanded: Array<{ text: string; srcIdx: number }> = [];
         for (let i = 0; i < work.length; i++) {
             if (counts[i] <= budget) expanded.push(work[i]);
-            else expanded.push(...await hardSplitByTokens(work[i], countTokens, budget));
+            else {
+                const pieces = await hardSplitByTokens(work[i].text, countTokens, budget);
+                for (const text of pieces) expanded.push({ text, srcIdx: work[i].srcIdx });
+            }
         }
         work = expanded;
     }
-    const counts = await countTokens(work);
-    const groups: string[][] = [];
-    let cur: string[] = [];
+    const counts = await countTokens(work.map(w => w.text));
+    const groups: LineGroup[] = [];
+    let curLines: string[] = [];
+    let curStart = 0;
+    let curEnd = 0;
     let curSum = 0;
     for (let i = 0; i < work.length; i++) {
-        if (cur.length && curSum + counts[i] > budget) {
-            groups.push(cur);
-            cur = [];
+        if (curLines.length && curSum + counts[i] > budget) {
+            groups.push({ lines: curLines, startIdx: curStart, endIdx: curEnd });
+            curLines = [];
             curSum = 0;
         }
-        cur.push(work[i]);
+        if (curLines.length === 0) curStart = work[i].srcIdx;
+        curEnd = work[i].srcIdx;
+        curLines.push(work[i].text);
         curSum += counts[i];
     }
-    if (cur.length) groups.push(cur);
+    if (curLines.length) groups.push({ lines: curLines, startIdx: curStart, endIdx: curEnd });
     return groups;
 }
 
