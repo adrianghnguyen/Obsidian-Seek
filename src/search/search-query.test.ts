@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { applyBm25Coverage, dedupByPath } from './search-query';
-import type { ScoredChunk } from '../types/types';
+import { describe, it, expect, vi } from 'vitest';
+import { applyBm25Coverage, dedupByPath, SearchQuery } from './search-query';
+import { DEFAULT_SETTINGS, type ScoredChunk } from '../types/types';
 
 function scored(
     note_path: string,
@@ -116,5 +116,76 @@ describe('dedupByPath — note-level multi-chunk aggregation & body-aware chunk 
         const farBehind = scored('Notes/Guide.md', 'weak', 0.72, { dense: 0.70, bm25: 0.45, heading_path: ['Appendix'] });
         const out = dedupByPath([top, farBehind], 5);
         expect(out[0].chunk_id).toBe('top');
+    });
+});
+
+describe('SearchQuery.search — cold BM25 during in-flight warmCaches falls back to vault ladder', () => {
+    it('returns emitVaultLadder results instead of empty [] when frameCache is present but bm25Cache is still null', async () => {
+        // Reproduces the post-reload race: runStartupWarm populated frameCache,
+        // warmPromise is still building bm25Cache, so ensureBm25() returns false
+        // leaving bm25Cache === null. search() must NOT silently return count=0.
+        const fallbackHit = scored('Notes/Billing.md', 'vault:Notes/Billing.md', 0.85, {
+            dense: 0,
+            bm25: 0.85,
+            hybrid: 0.13,
+            lexicalOnly: true,
+        });
+        const emitVaultLadder = vi.fn().mockResolvedValue({
+            results: [fallbackHit],
+            namePainted: false,
+            lexPainted: true,
+            nameMatchMs: 1,
+            nameHitCount: 0,
+            namePartialMs: 0,
+            lexPartialMs: 4,
+        });
+        const frame = {
+            orderedChunks: [fallbackHit],
+            orderedIds: [fallbackHit.chunk_id],
+            activePacked: new Uint8Array(48),
+            bytesPerVec: 48,
+            residentInt8: null,
+            residentScales: null,
+            embDim: 384,
+            validRows: [true],
+            tombstoneCount: 0,
+            generation: 1,
+        };
+        const cacheManager = {
+            frameCache: frame,
+            bm25Cache: null,
+            synonymCache: null,
+            peekResidentFrame: () => frame,
+            bm25CacheValid: () => false,
+            tryLoadPersistedBm25: vi.fn().mockResolvedValue(undefined),
+            tryLoadCrossDeviceBm25: vi.fn().mockResolvedValue(undefined),
+            ensureBm25: vi.fn().mockResolvedValue(false), // simulates warmPromise in flight
+        };
+        const sq = new SearchQuery({
+            app: { metadataCache: {}, vault: { getMarkdownFiles: () => [] } } as any,
+            store: {} as any,
+            cacheManager: cacheManager as any,
+            coord: { generation: 1, isWriting: () => false } as any,
+            embedder: {
+                embed: vi.fn().mockResolvedValue({
+                    vector: new Float32Array(384),
+                    iframeLatencyMs: 1,
+                }),
+            } as any,
+            binaryWorker: {} as any,
+            settings: structuredClone(DEFAULT_SETTINGS),
+            logger: { append: vi.fn().mockResolvedValue(undefined), appendError: vi.fn().mockResolvedValue(undefined) } as any,
+            shouldIndex: () => true,
+            delegates: {
+                peekResidentFrame: () => frame as any,
+                emitVaultLadder,
+                appendSearchTelemetry: vi.fn().mockResolvedValue(undefined),
+            },
+        });
+
+        const { results } = await sq.search('spreedly billing', 5);
+        expect(emitVaultLadder).toHaveBeenCalledTimes(1);
+        expect(results.length).toBe(1);
+        expect(results[0].note_path).toBe('Notes/Billing.md');
     });
 });

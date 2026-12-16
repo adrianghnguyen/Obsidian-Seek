@@ -649,6 +649,25 @@ describe('resolveCliSearchGate', () => {
     it('is ready when warm phase is clear, uiHealth ok, and chunks > 0', () => {
         expect(resolveCliSearchGate({ warmPhase: null, uiHealth: 'ok', chunks: 412 })).toBeNull();
     });
+
+    it('soft-warms right after reload when store is populated and uiHealth is ok but resident frame/BM25 warm is still pending', () => {
+        // Post-markIndexGoodEnough / pre-bootComplete window: warmPhase is null and
+        // uiHealth is ok, yet frameCache/bm25Cache are not ready yet.
+        expect(resolveCliSearchGate({
+            warmPhase: null,
+            uiHealth: 'ok',
+            chunks: 15896,
+            frameWarmPending: true,
+        })).toBe(CLI_SEARCH_WARMING);
+
+        // Once frame/BM25 are warm (or bootComplete), the gate clears.
+        expect(resolveCliSearchGate({
+            warmPhase: null,
+            uiHealth: 'ok',
+            chunks: 15896,
+            frameWarmPending: false,
+        })).toBeNull();
+    });
 });
 
 describe('resolveIndexUiStatus', () => {

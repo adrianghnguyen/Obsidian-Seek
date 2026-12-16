@@ -37,6 +37,26 @@ import {
 } from './insert-link';
 import { CLI_SEARCH_WARMING } from '../ui/index-notice';
 
+/**
+ * Ensure the resident search frame and BM25 cache are warm before headless CLI
+ * queries run. `orchestrator.search()` intentionally skips `ensureFrame()` so
+ * interactive modal keystrokes stay non-blocking; headless CLI callers already
+ * block on `ensureModelLoaded()` and must not silently fall back to cold-frame
+ * `totalChunks: 0` results when the IDB store is populated.
+ */
+async function ensureCliCachesWarm(orchestrator: SearchOrchestrator): Promise<void> {
+    if (typeof orchestrator.warmCaches !== 'function') return;
+    const hasFrame = typeof orchestrator.hasSearchableFrame === 'function'
+        ? orchestrator.hasSearchableFrame()
+        : true;
+    const hasBm25 = typeof orchestrator.hasBm25Cache === 'function'
+        ? orchestrator.hasBm25Cache()
+        : true;
+    if (!hasFrame || !hasBm25) {
+        await orchestrator.warmCaches('cli-search');
+    }
+}
+
 export interface SeekCliHost {
     app: App;
     settings: SeekSettings;
@@ -121,6 +141,7 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
                     : async (): Promise<{ results: ScoredChunk[]; entry: SearchEntry | null }> => {
                         return host.withQueryInFlight(async () => {
                             await host.ensureModelLoaded();
+                            await ensureCliCachesWarm(orchestrator);
                             return orchestrator.search(query, topK, recencyOverride);
                         });
                     };
@@ -189,6 +210,7 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
             try {
                 const { results } = await host.withQueryInFlight(async () => {
                     await host.ensureModelLoaded();
+                    await ensureCliCachesWarm(orchestrator);
                     return orchestrator.search(query, rank);
                 });
                 const hit = results[rank - 1];
@@ -238,6 +260,7 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
             try {
                 const { results } = await host.withQueryInFlight(async () => {
                     await host.ensureModelLoaded();
+                    await ensureCliCachesWarm(orchestrator);
                     return orchestrator.search(query, rank);
                 });
                 const hit = results[rank - 1];

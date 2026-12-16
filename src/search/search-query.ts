@@ -1050,10 +1050,23 @@ export class SearchQuery {
         const bm25CacheHit = await this.cacheManager.ensureBm25(orderedChunks);
         throwIfAborted();
         if (!this.cacheManager.bm25Cache) {
+            if (cleanedQuery.trim()) {
+                vault = await emitLadder(cleanedQuery, topK, onPartial, signal, t0);
+                throwIfAborted();
+            } else if (filters) {
+                vault.results = await runVaultFilterBrowse(filters, filterCtx, topK, signal);
+                throwIfAborted();
+            }
             const entry = this.emptySearchEntry(query, cleanedQuery, filters, topK, searchId, idbReadMs, performance.now() - t0);
+            entry.nameMatchMs = parseFloat(vault.nameMatchMs.toFixed(2));
+            entry.nameHitCount = vault.nameHitCount;
+            entry.nameEarlyPainted = vault.namePainted;
+            entry.namePartialMs = parseFloat(vault.namePartialMs.toFixed(2));
+            entry.lexPartialFired = vault.lexPainted;
+            entry.lexPartialMs = parseFloat(vault.lexPartialMs.toFixed(2));
             throwIfAborted();
             await runAppendSearchTelemetry(entry);
-            return { results: [], entry };
+            return { results: vault.results, entry };
         }
         if (this.cacheManager.bm25Cache && !frameBm25Coherent(frame, this.cacheManager.bm25Cache)) {
             this.onCoherenceDrift?.('search');

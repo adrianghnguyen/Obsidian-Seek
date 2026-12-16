@@ -441,6 +441,11 @@ export interface CliSearchGateInput {
     chunks: number | null;
     /** Full first-index or reindex pass — block even when chunks > 0. */
     fullJobActive?: boolean;
+    /**
+     * True while boot / startup cache warm is still populating the resident
+     * frame and BM25 index (e.g. post-markIndexGoodEnough, pre-bootComplete).
+     */
+    frameWarmPending?: boolean;
 }
 
 export const CLI_SEARCH_GATE_STARTING = 'Seek not ready — search index still loading';
@@ -472,6 +477,7 @@ export function resolveCliSearchGate(input: CliSearchGateInput): string | null {
     if (populated) {
         if (input.warmPhase === 'starting' || input.uiHealth === 'starting') return CLI_SEARCH_WARMING;
         if (input.warmPhase === 'restoring' || input.uiHealth === 'restoring') return CLI_SEARCH_WARMING;
+        if (input.frameWarmPending) return CLI_SEARCH_WARMING;
         if (input.uiHealth === 'updating' || input.uiHealth === 'ok') return null;
     }
     if (populated) return null;

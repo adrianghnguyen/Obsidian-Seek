@@ -962,15 +962,32 @@ export default class SeekPlugin extends Plugin {
         this.clearIndexDelta();
     }
 
+    private bypassBootBufferIfPending(): void {
+        if (!this.bootBuffer) return;
+        this.bootBufferBypassed = true;
+        const handle = this.bootBuffer;
+        this.bootBuffer = null;
+        handle.bypass();
+    }
+
     /** Readiness gate for seek:search / seek:open / seek:insert-link — null when search may run. */
     async cliSearchGateMessage(): Promise<string | null> {
+        // Explicit headless search intent beats the post-layout politeness buffer,
+        // mirroring openSearchModal() so CLI callers don't wait idle for 3.5s.
+        this.bypassBootBufferIfPending();
         let chunks = this.orchestrator ? await this.orchestrator.indexedChunkCount() : null;
         if ((chunks ?? 0) === 0 && (this.indexInventoryChunks ?? 0) > 0) chunks = this.indexInventoryChunks;
+        const bootComplete = this.startupTelemetry.view().bootComplete;
+        const cachesReady = (this.orchestrator?.hasSearchableFrame() ?? false)
+            && (this.orchestrator?.hasBm25Cache() ?? false);
+        const frameWarmPending = !cachesReady
+            && (!bootComplete || (this.orchestrator?.isWarmingCaches() ?? false));
         return resolveCliSearchGate({
             warmPhase: this.indexWarmPhase,
             uiHealth: this.indexUiHealth,
             chunks,
             fullJobActive: this.getIndexJob()?.kind === 'full',
+            frameWarmPending,
         });
     }
 
@@ -3414,12 +3431,7 @@ export default class SeekPlugin extends Plugin {
         this.pushTaskContext('search');
         // The user's search intent beats the boot politeness buffer: run the
         // deferred post-layout boot now instead of leaving them waiting for it.
-        if (this.bootBuffer) {
-            this.bootBufferBypassed = true;
-            const handle = this.bootBuffer;
-            this.bootBuffer = null;
-            handle.bypass();
-        }
+        this.bypassBootBufferIfPending();
         try {
             const wasLoaded = this.embedder.loaded;
             const loadPromise = this.ensureModelLoaded();
@@ -3472,8 +3484,12 @@ export default class SeekPlugin extends Plugin {
             // a running drain/flush yields at its next batch boundary.
             const { results } = await this.withQueryInFlight(async () => {
                 // No modal to overlap the cold-start, so block on the model load
-                // (3–10 s first call) before querying — same as the CLI handler.
+                // (3–10 s first call) and ensure the resident frame/BM25 are warm
+                // before querying — same as the CLI handler.
                 await this.ensureModelLoaded();
+                if (!orchestrator.hasSearchableFrame() || !orchestrator.hasBm25Cache()) {
+                    await orchestrator.warmCaches('cli-search');
+                }
                 // topK=1 — we only open the single best hit.
                 return orchestrator.search(query, 1);
             });

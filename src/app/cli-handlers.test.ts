@@ -201,6 +201,54 @@ describe('registerSeekCliHandlers', () => {
             expect(mockLexical).toHaveBeenCalledWith('warming query', 10);
             expect(outText).toContain('Notes/Lex.md');
         });
+
+        it('warms cold resident frame / BM25 caches before running search when gate is clear', async () => {
+            const registered: Record<string, Function> = {};
+            const order: string[] = [];
+            let frameWarm = false;
+            const mockWarm = vi.fn().mockImplementation(async (trigger: string) => {
+                order.push(`warm:${trigger}`);
+                frameWarm = true;
+            });
+            const mockSearch = vi.fn().mockImplementation(async () => {
+                order.push(`search:frameWarm=${frameWarm}`);
+                return {
+                    results: frameWarm
+                        ? [{ note_path: 'Notes/Alpha.md', title: 'Alpha', score: 0.91, snippet: 'hit' }]
+                        : [],
+                    entry: { totalChunks: frameWarm ? 15896 : 0, nameEarlyPainted: false, namePartialMs: 0 },
+                };
+            });
+
+            const host: SeekCliHost = {
+                app: {} as any,
+                settings: {} as any,
+                orchestrator: {
+                    hasSearchableFrame: () => frameWarm,
+                    hasBm25Cache: () => frameWarm,
+                    warmCaches: mockWarm,
+                    search: mockSearch,
+                } as any,
+                cliSearchGateMessage: async () => null,
+                withQueryInFlight: async fn => fn(),
+                ensureModelLoaded: async () => { order.push('model'); },
+                openIndexedFile: async () => {},
+                registerCliHandler: (id, desc, params, handler) => {
+                    registered[id] = handler;
+                },
+            };
+            registerSeekCliHandlers(host);
+
+            const out = JSON.parse(await registered['seek:search']({ query: 'post reload query', format: 'json' }));
+            expect(mockWarm).toHaveBeenCalledWith('cli-search');
+            expect(order).toEqual(['model', 'warm:cli-search', 'search:frameWarm=true']);
+            expect(out.count).toBe(1);
+            expect(out.results[0].path).toBe('Notes/Alpha.md');
+
+            // Second call with already-warm frame/BM25 must NOT re-invoke warmCaches.
+            await registered['seek:search']({ query: 'second query', format: 'json' });
+            expect(mockWarm).toHaveBeenCalledTimes(1);
+        });
     });
 
     describe('seek:open handler', () => {
