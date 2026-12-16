@@ -4,6 +4,28 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.3-beta.1
+
+Beta 1.16.3-beta.1: EmbeddingGemma 2 document prompt and runtime fixes, YAML list parsing and noise cleanup, and multi-word search context ranking.
+
+### Added
+
+- **EmbeddingGemma 2 `title:` prompt.** Documents embed as `title: <note title> | text: ...` instead of `title: none`; `promptVersion` 2 is stamped into index and sidecar identity so older Gemma 2 indexes reindex cleanly while Granite indexes stay compatible.
+- **Raw token counting.** `tokenCountsRaw` counts sub-fragments without the document prefix for small-note and token-budget packing.
+
+### Changed
+
+- **Multi-word title match.** `titleMatchBoost` gives a graded partial-title bonus instead of dropping to zero when a query adds context words beyond the title.
+- **Note-level ranking and snippets.** `dedupByPath` aggregates multi-chunk evidence and prefers body-aware chunks; passage windows score multi-line spans and keep left context; Telescope preview highlights and scroll anchors use the matched passage.
+- **EmbeddingGemma 2 runtime.** Explicit tokenization and `max_length`, direct `sentence_embedding` read with output tensor disposal, and a WebGPU per-batch token ceiling.
+
+### Fixed
+
+- **0-indent YAML lists.** Frontmatter lists (aliases, topics, categories, authors) written without indentation are no longer dropped.
+- **Property noise.** Literal `null` values and vault machinery keys no longer leak into the dense suffix or BM25 properties field.
+- **Upgrade and fleet recovery.** `promptVersion` persists across all meta writes, version-stale indexes no longer mix vectors or spin in catch-up, and the lead producer can run Full reindex when all peers are stale.
+- **Tokenizer and query bound.** `ensureTokenizer` and model load default to the active model spec; `getQueryBound` uses canonical tokens.
+
 ## 1.16.2
 
 Stable 1.16.2: small-note packing (`packChunks`), v10 sidecar hydration, catch-up GPU scaling and contributor `peerSyncPending` fixes, sub-2% minor coverage gap status bar polish, and search-modal query-to-alias actions. Covers `1.16.2-beta.1`–`beta.7`.
