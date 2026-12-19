@@ -4,6 +4,19 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.3-beta.3
+
+Beta 1.16.3-beta.3: prevents silent sidecar drops after hidden full reindexes, warns when Obsidian Sync blocks `Seek Index/`, and removes misleading `0 / N · 0%` counts while parked waiting for sync.
+
+### Added
+
+- **Obsidian Sync block warning.** `checkObsidianSyncSidecarBlock` detects when **Sync all other types** (`unsupported`) is disabled or `Seek Index` (or a parent folder) is excluded from Sync, surfacing a top-level warning in Settings → **Index** and in the diagnostic report (`obsidianSyncWarning`).
+
+### Fixed
+
+- **Hidden-window full-reindex sidecar flush.** `mayWriteSidecar` now allows a producer finishing a `full` reindex to flush even when the window is hidden with peers present (since `clearDevice()` already wiped prior shards at pass start). Skipped flushes are logged to forensics (`sidecar-flush-skipped`) and the console instead of dropping silently.
+- **Parked wait-for-producer progress display.** Suppresses fabricated `0 / N · 0%` determinate counts when parked waiting for matching producer shards (`waitingForSidecar && !hydrating && inventoryFiles === 0`), and surfaces `fleetStatus.copy` directly at the top level of Settings → **Index** when waiting.
+
 ## 1.16.3-beta.2
 
 Beta 1.16.3-beta.2: fixes empty search results right after plugin reload.
