@@ -88,6 +88,15 @@
     max-height: calc(var(--seek-vvh, 100vh) - var(--seek-top));
 }
 
+/* Phone themes commonly pad .modal-content (Baseline: `body.is-phone
+   .modal:not(.mod-sidebar-layout) .modal-content`, 0-4-1), which beats the
+   2-class `padding: 0` reset below. That insets the query row and pushes it
+   down, so the absolutely positioned X no longer lines up with the glyph row.
+   This 0-5-0 selector restores the edge-to-edge layout. */
+.modal-container .modal.seek-modal.seek-mobile .modal-content {
+    padding: 0;
+}
+
 /* The footer legend is all physical-keyboard hints (↑↓ / ↵ / ⌘↵ / tab / esc) —
    meaningless with a touch keyboard, and it steals vertical room from results.
    Drop the hint groups on mobile. */

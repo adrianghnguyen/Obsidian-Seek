@@ -187,6 +187,9 @@ export class Plugin extends Component {
     async loadData(): Promise<unknown> { return {}; }
     async saveData(_data: unknown): Promise<void> {}
     addCommand(_cmd: unknown): unknown { return _cmd; }
+    addRibbonIcon(_icon: string, _title: string, _cb: () => void): HTMLElement {
+        return stubEl() as unknown as HTMLElement;
+    }
     addSettingTab(_tab: unknown): void {}
     registerObsidianProtocolHandler(_action: string, _handler: unknown): void {}
     registerEvent(_eventRef: unknown): void {}

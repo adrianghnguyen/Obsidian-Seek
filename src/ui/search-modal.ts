@@ -28,6 +28,7 @@ import { matchStrength } from '../search/dense-stats';
 import { SuggestEngine } from '../search/suggest';
 import { PillQueryField } from './query-field';
 import { openBaseAtTarget, openFileAtTarget, resolveOpenTarget, shouldKeepModalOpen, type OpenTarget } from '../app/open-target';
+import { scrollEditorToLine, type ScrollableEditor } from './chunk-scroll';
 import {
     buildNoteLink,
     insertLinkInEditor,
@@ -309,9 +310,41 @@ export interface IndexBanner {
     showAction: boolean;
 }
 
+// Window inside which a second open of the SAME result is treated as the same
+// gesture (a double-click, Enter key-repeat, or a click and an Enter landing on
+// one row together), so it is neither re-opened nor re-logged.
+export const DUPLICATE_OPEN_MS = 600;
+
+// Admission gate for openResult. A plain open replaces the active tab and closes
+// the modal, so once one has started every later open in this modal is a
+// duplicate (the close is async; a second click/Enter can land before it).
+// Tab-split / keepOpen opens keep the modal up for deliberate fan-out, so only
+// a repeat of the same chunk within DUPLICATE_OPEN_MS is dropped there.
+export class OpenGate {
+    private plainStarted = false;
+    private last: { chunkId: string; at: number } | null = null;
+
+    admit(chunkId: string, keepOpen: boolean, now: number): boolean {
+        if (this.plainStarted) return false;
+        if (this.last && this.last.chunkId === chunkId && now - this.last.at < DUPLICATE_OPEN_MS) return false;
+        this.last = { chunkId, at: now };
+        if (!keepOpen) this.plainStarted = true;
+        return true;
+    }
+
+    // A plain open that bailed before opening anything (result no longer on
+    // disk or view threw) must not lock the modal: re-arm so the user can pick another row.
+    release(): void {
+        this.plainStarted = false;
+        this.last = null;
+    }
+}
+
 export class SeekSearchModal extends Modal {
     private orchestrator: SearchOrchestrator;
     private logger: SeekLogger;
+    // Dedups opens across the pointer and keyboard paths (see OpenGate).
+    private openGate = new OpenGate();
     // The token/pill query field (Component 1). Owns the contenteditable, the
     // committed operator pills, ghost autocomplete, and the suggestion dropdown;
     // emits the serialized query string back to us on every change.
@@ -2361,6 +2394,24 @@ export class SeekSearchModal extends Modal {
     }
 
     private async openResult(r: ScoredChunk, rank: number, target: OpenTarget): Promise<void> {
+        // Default: dismiss after any open (Quick Switcher-like). Opt-in Display
+        // setting keepSearchOpenOnTabSplit restores fan-out (background leaf +
+        // refocus query). Plain Enter/click always dismisses.
+        const keepOpen = shouldKeepModalOpen(target, this.settings.keepSearchOpenOnTabSplit);
+        // One gesture, one open: drop a duplicate (double-click, key-repeat, or a
+        // pointer + keyboard handler both firing) before it opens or logs anything.
+        if (!this.openGate.admit(r.chunk_id, keepOpen, performance.now())) return;
+        try {
+            await this.openAdmitted(r, rank, target, keepOpen);
+        } catch (e) {
+            // A failed open (file vanished mid-read, a view plugin threw) must not
+            // leave the gate latched, or every later pick in this modal is dropped.
+            this.openGate.release();
+            console.error('[seek] result open failed', e);
+        }
+    }
+
+    private async openAdmitted(r: ScoredChunk, rank: number, target: OpenTarget, keepOpen: boolean): Promise<void> {
         // Emit click event BEFORE opening the file — the file-open switches
         // workspace state and might cancel pending work. We don't await the
         // logger write so click latency stays imperceptible.
@@ -2371,12 +2422,7 @@ export class SeekSearchModal extends Modal {
         this.captureRecent();
 
         const file = this.app.vault.getAbstractFileByPath(r.note_path);
-        if (!(file instanceof TFile)) return;
-
-        // Default: dismiss after any open (Quick Switcher-like). Opt-in Display
-        // setting keepSearchOpenOnTabSplit restores fan-out (background leaf +
-        // refocus query). Plain Enter/click always dismisses.
-        const keepOpen = shouldKeepModalOpen(target, this.settings.keepSearchOpenOnTabSplit);
+        if (!(file instanceof TFile)) { this.openGate.release(); return; }
 
         // A .base is a saved query/view, not editable text. Skip the markdown
         // highlight + scroll path (buildMatchHighlight/scrollLeafToChunk assume a
@@ -2469,13 +2515,8 @@ export class SeekSearchModal extends Modal {
     private scrollLeafToChunk(leaf: { view: unknown }, r: ScoredChunk, targetLine?: number): void {
         const view = leaf.view;
         if (view instanceof MarkdownView && r.start_line > 0) {
-            const editor = view.editor;
-            const line = targetLine !== undefined ? targetLine : Math.max(0, r.start_line - 1);
-            editor.setCursor({ line, ch: 0 });
-            editor.scrollIntoView({
-                from: { line, ch: 0 },
-                to: { line: Math.max(line, r.end_line - 1), ch: 0 },
-            }, true);
+            const line1Based = targetLine !== undefined ? targetLine + 1 : r.start_line;
+            scrollEditorToLine(view.editor as unknown as ScrollableEditor, line1Based);
         }
     }
 
