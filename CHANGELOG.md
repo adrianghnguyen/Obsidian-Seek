@@ -4,6 +4,10 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.16.3-beta.4
+
+Beta 1.16.3-beta.4: adds right-click editor selection search with lightweight Markdown cleanup and link replacement over the highlighted phrase.
+
 ### Added
 
 - **Right-click selection search.** Highlight text in an editor and choose **Search in Seek** from the context menu to open Seek pre-filled with the cleaned phrase (stripping lightweight Markdown formatting while preserving Seek filters), running immediately, and replacing the highlighted text when inserting a link.
