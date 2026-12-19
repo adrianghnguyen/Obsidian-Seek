@@ -479,6 +479,7 @@ export interface ModelLifecycleEntry {
     timestamp: string;
     event: 'unload';
     reason: 'idle' | 'background';
+    scope?: 'model' | 'tokenizer';
     heapMB: number | null;
 }
 

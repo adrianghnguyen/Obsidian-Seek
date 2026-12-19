@@ -16,6 +16,7 @@ import {
     clearWebgpuDemoted,
     recordActiveBackend,
     maybeDemoteOnCrash,
+    isUnexpectedGpuLoss,
     residentInt8Enabled,
     RESIDENT_INT8_MAX_BYTES,
     getStartupWarm,
@@ -266,5 +267,21 @@ describe('sidecar fleet role (per-device)', () => {
         expect(getPendingEmbeddingModel()).toBeNull();
         setSidecarIndexRole('auto');
         expect(getSidecarIndexRole()).toBe('auto');
+    });
+});
+
+describe('isUnexpectedGpuLoss', () => {
+    it('unexpected webgpu-device-lost triggers recovery', () => {
+        expect(isUnexpectedGpuLoss({ kind: 'webgpu-device-lost', reason: 'unknown' })).toBe(true);
+        expect(isUnexpectedGpuLoss({ kind: 'webgpu-device-lost' })).toBe(true);
+    });
+
+    it('intentional destroy() (reason destroyed) does not trip recovery', () => {
+        expect(isUnexpectedGpuLoss({ kind: 'webgpu-device-lost', reason: 'destroyed' })).toBe(false);
+    });
+
+    it('non-gpu-loss events never trip recovery', () => {
+        expect(isUnexpectedGpuLoss({ kind: 'webgpu-device-created' })).toBe(false);
+        expect(isUnexpectedGpuLoss({ kind: 'webgpu-uncaptured-error' })).toBe(false);
     });
 });

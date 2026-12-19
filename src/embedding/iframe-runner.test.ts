@@ -862,3 +862,76 @@ describe('transformers.js 4.3.1 EmbeddingGemma 2 runtime fixes', () => {
         expect(() => new Function(workerGemma)).not.toThrow();
     });
 });
+
+// GH #11/#12: tx.js 4.2.0 discovers files with revision 'main' even when we pin
+// a commit, so offline those probes miss transformers-cache and the load dies
+// with "Failed to fetch". Both the iframe child and the Blob embed worker wrap
+// env.fetch (when !isLocalBase) to answer network failures from cache, trying
+// the pinned-revision key for /resolve/main/ URLs.
+describe('iframe child & embed worker offline fetch — cache fallback (GH #11/#12)', () => {
+    const script = buildChildScript('https://example.com/cdn', 384);
+    const start = script.indexOf('\nfunction makeOfflineFetch(') + 1;
+    const end = script.indexOf('\n}\n', start) + 2;
+    type F = (input: string, init?: unknown) => Promise<unknown>;
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    const makeOfflineFetch = new Function('TX_CACHE_NAME', script.slice(start, end) + '\nreturn makeOfflineFetch;')('transformers-cache') as
+        (base: F, revision: string | null, open: (n: string) => Promise<{ match: (k: string) => Promise<unknown> }>) => F;
+    const SHA = 'abc123';
+    const pinned = 'https://huggingface.co/org/model/resolve/' + SHA + '/config.json';
+    const store = new Map<string, unknown>([[pinned, 'CACHED_CONFIG']]);
+    const open = async () => ({ match: async (k: string) => store.get(k) });
+    const offline: F = async () => { throw new TypeError('Failed to fetch'); };
+
+    it('is installed on every fresh transformers.js instance and gated on !isLocalBase', () => {
+        const fnStart = script.indexOf('async function freshTransformers(modelId, revision)');
+        expect(fnStart).toBeGreaterThan(-1);
+        const fnEnd = script.indexOf('\n}\n', fnStart);
+        const fnBody = script.slice(fnStart, fnEnd);
+        expect(fnBody).toContain('if (!isLocalBase && typeof caches !== \'undefined\' && typeof env.fetch === \'function\')');
+        expect(fnBody).toContain('env.fetch = makeOfflineFetch(env.fetch, revision');
+        expect(script).not.toMatch(/await freshTransformers\(modelId\)/);
+    });
+
+    it('maps a failed /resolve/main/ request to the pinned-revision cache entry', async () => {
+        const f = makeOfflineFetch(offline, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe('CACHED_CONFIG');
+    });
+
+    it('serves an exact cache hit for any URL when the network fails', async () => {
+        const f = makeOfflineFetch(offline, null, open);
+        await expect(f(pinned)).resolves.toBe('CACHED_CONFIG');
+    });
+
+    it('rethrows the network error when nothing is cached', async () => {
+        const f = makeOfflineFetch(offline, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/tokenizer.json')).rejects.toThrow('Failed to fetch');
+    });
+
+    it('passes online responses through untouched, including HTTP errors', async () => {
+        const res404 = { status: 404 };
+        const f = makeOfflineFetch(async () => res404, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe(res404);
+    });
+
+    it('wires makeOfflineFetch into buildEmbedWorkerScript guarded on !isLocalBase and caches', () => {
+        const workerScript = buildEmbedWorkerScript(
+            'https://cdn.example.com/tx',
+            'onnx-community/granite-embedding-small-english-r2-ONNX',
+            SHA,
+            384,
+        );
+        expect(workerScript).toContain("const TX_CACHE_NAME = 'transformers-cache';");
+        expect(workerScript).toContain('function makeOfflineFetch(baseFetch, revision, openCache)');
+        expect(workerScript).toContain("const isLocalBase = MODEL_ID.includes('://') && !MODEL_ID.includes('huggingface.co');");
+        expect(workerScript).toContain("if (!isLocalBase && typeof caches !== 'undefined' && typeof env.fetch === 'function')");
+        expect(workerScript).toContain('env.fetch = makeOfflineFetch(env.fetch, REVISION');
+
+        const wStart = workerScript.indexOf('function makeOfflineFetch');
+        const wEnd = workerScript.indexOf('\n}\n', wStart) + 2;
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        const workerOfflineFetch = new Function('TX_CACHE_NAME', workerScript.slice(wStart, wEnd) + '\nreturn makeOfflineFetch;')('transformers-cache') as
+            (base: F, revision: string | null, open: (n: string) => Promise<{ match: (k: string) => Promise<unknown> }>) => F;
+        const f = workerOfflineFetch(offline, SHA, open);
+        return expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe('CACHED_CONFIG');
+    });
+});

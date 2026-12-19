@@ -200,6 +200,13 @@ export function resolveDevice(): 'auto' | 'wasm' {
 // signature) WHILE WebGPU was the active backend. Never on desktop, and never
 // when the kill happened on WASM (demoting WebGPU there is a no-op that would
 // falsely read as a fix). Returns true if it tripped.
+// A 'webgpu-device-lost' event from the iframe's requestDevice hook means the
+// GPU went away under us, EXCEPT reason 'destroyed': that is our own
+// device.destroy() (or a teardown), and must not reject in-flight RPCs.
+export function isUnexpectedGpuLoss(event: { kind?: unknown; reason?: unknown }): boolean {
+    return event.kind === 'webgpu-device-lost' && event.reason !== 'destroyed';
+}
+
 export function maybeDemoteOnCrash(verdict: string): boolean {
     if (verdict !== 'crash-while-indexing-foreground') return false;
     if (!Platform.isMobile) return false;

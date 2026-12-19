@@ -80,6 +80,11 @@ export function idleFlushDelayMs(): number {
 // timer counts as `pending`), not by the relative size of these constants.
 // Checked on a coarse interval — a minute of slack on a 3-minute idle is fine.
 export const IDLE_UNLOAD_MS = 3 * 60 * 1000;
+// Tokenizer-only iframes (hydrate path, no model) idle out slower: longer than
+// the 5-min periodicReconcile poll, so a peer flushing to the sidecar every
+// poll keeps one resident tokenizer instead of a re-parse per tick.
+// Background unload still frees it immediately.
+export const TOKENIZER_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 export const UNLOAD_CHECK_MS = 60 * 1000;
 
 // A delta larger than this isn't an edit — it's a bulk import (paste, vault sync,
@@ -220,7 +225,11 @@ export class PluginSchedulerManager {
         // Mobile, or desktop energy saver: reset the WASM/GPU heap during idle.
         registerInterval(window.setInterval(() => {
             if (!pauseBackgroundGpu()) return;
-            if (Date.now() - this.host.lastModelUseAt >= IDLE_UNLOAD_MS) {
+            // Also count tokenizer-only use (sidecar hydrate / compaction call
+            // ensureTokenizer + tokenCounts, never ensureModelLoaded).
+            const lastUse = Math.max(this.host.lastModelUseAt, this.host.embedder.lastTokenizerUseAt ?? 0);
+            const threshold = this.host.embedder.loaded ? IDLE_UNLOAD_MS : TOKENIZER_IDLE_UNLOAD_MS;
+            if (Date.now() - lastUse >= threshold) {
                 this.host.maybeUnloadEmbedder('idle');
             }
         }, UNLOAD_CHECK_MS));

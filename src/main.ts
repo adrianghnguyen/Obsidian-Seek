@@ -129,7 +129,7 @@ import {
     type StoredStartupBoot,
 } from './diagnostics/session-telemetry';
 import { SeekSettingTab } from './settings/settings-tab';
-import { collectPlatformInfo, isMobilePlatform, resolveDevice, recordActiveBackend, maybeDemoteOnCrash, getStartupWarm, getSidecarIndexRole, getEnergySaver, pauseBackgroundGpu } from './embedding/platform';
+import { collectPlatformInfo, isMobilePlatform, resolveDevice, recordActiveBackend, maybeDemoteOnCrash, isUnexpectedGpuLoss, getStartupWarm, getSidecarIndexRole, getEnergySaver, pauseBackgroundGpu } from './embedding/platform';
 import { CompositorPacer, cheapYield } from './index/pacer';
 import { shouldUnloadEmbedder, type UnloadGateState } from './embedding/embedder-lifecycle';
 import { IndexDeltaTracker, type IndexDeltaSnapshot } from './index/index-delta-view';
@@ -1184,8 +1184,9 @@ export default class SeekPlugin extends Plugin {
             // embedBatch would otherwise hang on the dead device until the per-RPC
             // timeout; reject it now (recoverable, NOT 'DISPOSED') so the embed
             // catch's recycle+retry rebuilds a fresh device promptly. Skipped while
-            // unloading — the iframe is being torn down; don't poke it.
-            if (kind === 'webgpu-device-lost' && !this.unloading) {
+            // unloading — the iframe is being torn down; don't poke it. Also
+            // skipped for an intentional destroy() (reason 'destroyed').
+            if (isUnexpectedGpuLoss(event) && !this.unloading) {
                 this.embedder.failInflight('webgpu device lost');
             }
         };
@@ -1949,6 +1950,11 @@ export default class SeekPlugin extends Plugin {
         this.bootContinuationDone = true;
 
         let identityHandled = false;
+        // Span the onload hydrate like periodicReconcile does. Load-bearing for
+        // the unload gate: a tokenizer-only iframe is now unloadable, so without
+        // `busy` here a background/idle unload could tear the tokenizer down
+        // mid-reChunkLive.
+        this.pushTaskContext('reconcile');
         try {
             if (this.settings.sidecarEnabled && ctx.migrateSidecarPath
                 && ctx.legacySidecarDir && ctx.legacySidecarDir !== ctx.sidecarIndexDir) {
@@ -1972,6 +1978,8 @@ export default class SeekPlugin extends Plugin {
             if (this.isBootCurrent(bootGen) && !isTransientIdbUnavailable(e)) {
                 await this.logger.appendError('sidecar-hydrate-onload', e).catch(() => {});
             }
+        } finally {
+            this.popTaskContext('reconcile');
         }
         await this.maybeSteerSidecarLocation().catch(() => {});
         await this.maybeCompleteConsumerHydrateBoot();
@@ -2155,8 +2163,12 @@ export default class SeekPlugin extends Plugin {
     }
 
     private maybeUnloadEmbedder(reason: 'idle' | 'background'): void {
+        // A tokenizer-only iframe (hydrate path, no model) counts as resident:
+        // it holds the parsed tokenizer + a transformers.js instance, and on
+        // mobile most sessions never load the model at all.
+        const modelLoaded = this.embedder.loaded;
         const gate: UnloadGateState = {
-            loaded: this.embedder.loaded,
+            loaded: modelLoaded || this.embedder.tokenizerLoaded,
             busy: this.currentTaskContext !== 'idle',
             queryActive: this.indexingBlocked,
             running: this.flushing || this.catchUpRunning || this.driftRecoveryRunning,
@@ -2172,6 +2184,7 @@ export default class SeekPlugin extends Plugin {
             timestamp: new Date().toISOString(),
             event: 'unload',
             reason,
+            scope: modelLoaded ? 'model' : 'tokenizer',
             heapMB: heap ? heap.usedJSHeapSize / 1e6 : null,
         }).catch(() => {});
         // Synchronous breadcrumb too — the background unload races a possible

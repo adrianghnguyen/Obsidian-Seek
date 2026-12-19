@@ -7,6 +7,9 @@ import {
     IDLE_FLUSH_MS,
     ENERGY_SAVER_IDLE_FLUSH_MS,
     STRUCT_FLUSH_MS,
+    IDLE_UNLOAD_MS,
+    TOKENIZER_IDLE_UNLOAD_MS,
+    UNLOAD_CHECK_MS,
     BULK_DELTA_THRESHOLD,
 } from './plugin-schedulers';
 import { setEnergySaver } from '../embedding/platform';
@@ -71,7 +74,7 @@ describe('PluginSchedulerManager', () => {
                 getExcludedLivePaths: vi.fn(() => ['excluded.md']),
                 peerAhead: false,
             } as any,
-            embedder: { loaded: true } as any,
+            embedder: { loaded: true, lastTokenizerUseAt: 0 } as any,
             store: {
                 getFileRecord: vi.fn(async (path: string) => storedFiles.get(path) ?? null),
             } as any,
@@ -395,6 +398,39 @@ describe('PluginSchedulerManager', () => {
             expect(schedulers.structTimer).toBeNull();
             expect(schedulers.dirtyQueue.size).toBe(0);
             expect(schedulers.deletedQueue.size).toBe(0);
+        });
+    });
+
+    describe('idle unload thresholds (model vs tokenizer)', () => {
+        it('unloads loaded model after IDLE_UNLOAD_MS when energy saver is on', () => {
+            setEnergySaver(true);
+            host.lastModelUseAt = Date.now();
+            (host.embedder as any).loaded = true;
+            schedulers.wireBackgroundIntervals(() => {});
+
+            vi.advanceTimersByTime(IDLE_UNLOAD_MS - UNLOAD_CHECK_MS);
+            expect(host.maybeUnloadEmbedder).not.toHaveBeenCalled();
+
+            vi.advanceTimersByTime(UNLOAD_CHECK_MS);
+            expect(host.maybeUnloadEmbedder).toHaveBeenCalledWith('idle');
+            setEnergySaver(false);
+        });
+
+        it('keeps standalone tokenizer warm across 5-min reconcile and unloads at TOKENIZER_IDLE_UNLOAD_MS', () => {
+            setEnergySaver(true);
+            host.lastModelUseAt = 0;
+            (host.embedder as any).loaded = false;
+            (host.embedder as any).lastTokenizerUseAt = Date.now();
+            schedulers.wireBackgroundIntervals(() => {});
+
+            // Still warm past IDLE_UNLOAD_MS (3 min) and past 5-min periodicReconcile
+            vi.advanceTimersByTime(5 * 60 * 1000);
+            expect(host.maybeUnloadEmbedder).not.toHaveBeenCalled();
+
+            // Unloads once TOKENIZER_IDLE_UNLOAD_MS (10 min) has elapsed
+            vi.advanceTimersByTime(TOKENIZER_IDLE_UNLOAD_MS - 5 * 60 * 1000);
+            expect(host.maybeUnloadEmbedder).toHaveBeenCalledWith('idle');
+            setEnergySaver(false);
         });
     });
 });

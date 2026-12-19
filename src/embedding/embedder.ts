@@ -226,6 +226,7 @@ export class LocalEmbedder {
     get dtype(): Dtype { return this._dtype; }
     get glue(): string | null { return this._glue; }
     get loaded(): boolean { return this._loaded; }
+    get tokenizerLoaded(): boolean { return this._tokenizerLoaded; }
     // Model id of the current/last pipeline — what the orchestrator stamps
     // into index meta so a later load can detect model-vs-index drift.
     get modelId(): string { return this._lastModelId; }
@@ -326,6 +327,10 @@ export class LocalEmbedder {
         this._dtype = result.dtype;
         this._glue = result.glue ?? null;
         this._loaded = true;
+        // The iframe released its standalone tokenizer on this successful load
+        // (the pipeline's own serves tokenCounts now); mirror it so
+        // tokenizerLoaded keeps meaning "a standalone tokenizer is resident".
+        this._tokenizerLoaded = false;
         this.queryEmbedCache.clear();   // vectors are pipeline-specific; new load invalidates them
 
         const checks: string[] = [];
@@ -526,6 +531,8 @@ export class LocalEmbedder {
     // _loaded true on success, false (and throws) if the rebuild fails.
     async recycle(): Promise<void> {
         this._loaded = false;
+        // Same reason as teardown(): the disposed iframe takes any tokenizer with it.
+        this._tokenizerLoaded = false;
         // Capture before dispose: teardown() may swap this.runner to a fresh
         // empty iframe while we await (plugin:reload / idle-unload / Delete-model).
         // Re-init/load on the replacement would rebuild ~250 MB after teardown
@@ -609,6 +616,7 @@ export class LocalEmbedder {
     // enforcement + bucket routing in search.ts.
     async tokenCounts(texts: string[]): Promise<number[]> {
         if (!this._loaded && !this._tokenizerLoaded) throw new Error('Neither model nor tokenizer loaded.');
+        this.lastTokenizerUseAt = Date.now();
         return this.runner.tokenCounts(texts.map(t => formatDocumentText(t)));
     }
 
@@ -617,6 +625,7 @@ export class LocalEmbedder {
     // so documentPrefix tokens aren't multi-charged on every paragraph/line.
     async tokenCountsRaw(texts: string[]): Promise<number[]> {
         if (!this._loaded && !this._tokenizerLoaded) throw new Error('Neither model nor tokenizer loaded.');
+        this.lastTokenizerUseAt = Date.now();
         return this.runner.tokenCounts(texts);
     }
 
@@ -624,17 +633,26 @@ export class LocalEmbedder {
     // full model load already includes the tokenizer, so this no-ops when
     // _loaded. Otherwise it pulls just the vocab/merges (a few MB) — the
     // hydrate can then reproduce token-budget splits without the ~250 MB model
-    // it exists to avoid on mobile. Cheap and idempotent.
+    // it exists to avoid on mobile. Cheap and idempotent. The iframe drops this
+    // standalone copy once a full model load succeeds (the pipeline brings its own).
     private _tokenizerLoaded = false;
+    // Epoch ms of the last ensureTokenizer/tokenCounts/tokenCountsRaw. The hydrate
+    // never goes through main.ts ensureModelLoaded, so the idle-unload timer
+    // reads max(lastModelUseAt, this) to keep a tokenizer-only iframe from
+    // looking idle mid-hydrate (and to make it unloadable once the hydrate is done).
+    lastTokenizerUseAt = 0;
     async ensureTokenizer(
         modelId: string = currentModelSpec().repo,
         revision: string | null = currentModelSpec().revision,
     ): Promise<void> {
+        this.lastTokenizerUseAt = Date.now();
         if (this._loaded || this._tokenizerLoaded) return;
         const init = await this.init();
         if (!init.iframeReady) throw new Error(init.error ?? 'iframe init failed');
         await this.runner.loadTokenizer(modelId, revision);
-        this._tokenizerLoaded = true;
+        // A model load that finished during the await already serves tokenCounts
+        // (and the iframe declined the standalone copy), so don't claim one.
+        if (!this._loaded) this._tokenizerLoaded = true;
     }
 
     // Capability probe — see iframe-runner.ts. Exposed here so callers

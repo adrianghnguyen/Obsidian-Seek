@@ -236,6 +236,32 @@ const EMBED_WORKER_BODY = [
     "let tx = null;          // transformers module namespace",
     "let pipe = null;        // feature-extraction pipeline",
     "let loadingPromise = null;",
+    "const TX_CACHE_NAME = 'transformers-cache';",
+    "function makeOfflineFetch(baseFetch, revision, openCache) {",
+    "    return async function offlineFetch(input, init) {",
+    "        try {",
+    "            return await baseFetch(input, init);",
+    "        } catch (err) {",
+    "            const url = typeof input === 'string' ? input",
+    "                : (input && typeof input.url === 'string' ? input.url : '');",
+    "            if (!url) throw err;",
+    "            let cache;",
+    "            try { cache = await openCache(TX_CACHE_NAME); } catch (_) { cache = null; }",
+    "            if (cache) {",
+    "                const keys = [url];",
+    "                if (revision && revision !== 'main' && url.includes('/resolve/main/')) {",
+    "                    keys.push(url.replace('/resolve/main/', '/resolve/' + revision + '/'));",
+    "                }",
+    "                for (const k of keys) {",
+    "                    let hit;",
+    "                    try { hit = await cache.match(k); } catch (_) { hit = undefined; }",
+    "                    if (hit) return hit;",
+    "                }",
+    "            }",
+    "            throw err;",
+    "        }",
+    "    };",
+    "}",
     "",
     "async function ensurePipeline() {",
     "    if (pipe) return pipe;",
@@ -248,6 +274,10 @@ const EMBED_WORKER_BODY = [
     "            restore();",
     "        }",
         "        const { pipeline: createPipeline, env, AutoConfig } = tx;",
+    "        const isLocalBase = MODEL_ID.includes('://') && !MODEL_ID.includes('huggingface.co');",
+    "        if (!isLocalBase && typeof caches !== 'undefined' && typeof env.fetch === 'function') {",
+    "            env.fetch = makeOfflineFetch(env.fetch, REVISION, (n) => caches.open(n));",
+    "        }",
     "        env.allowLocalModels = false;",
     "        env.allowRemoteModels = true;",
     "        env.useBrowserCache = true;",
@@ -638,8 +668,45 @@ function disposeOutputs(outputs, keep) {
 // map keys on the full URL (fragment included) so '#seek-gen-2' is a
 // distinct instance, while fetch strips the fragment — same HTTP cache
 // entry, no re-download.
+// Offline loads (GH #11/#12). tx.js 4.2.0's file DISCOVERY ignores the pinned
+// revision: pipeline() calls get_pipeline_files(task, model, {device, dtype})
+// with no revision, so get_config fetches /resolve/main/config.json, and
+// AutoTokenizer's get_tokenizer_files probes /resolve/main/tokenizer_config.json
+// with {} options. Our files are cached under /resolve/<sha>/, so those probes
+// miss transformers-cache and hit the network. Offline that throws
+// "Failed to fetch" (config: fatal, every dtype and the wasm path fail) or
+// reads as "no tokenizer files". Wrapping env.fetch lets a failed network
+// fetch fall back to transformers-cache (exact URL, then /resolve/<revision>/
+// when the probe used /resolve/main/).
+const TX_CACHE_NAME = 'transformers-cache';
+function makeOfflineFetch(baseFetch, revision, openCache) {
+    return async function offlineFetch(input, init) {
+        try {
+            return await baseFetch(input, init);
+        } catch (err) {
+            const url = typeof input === 'string' ? input
+                : (input && typeof input.url === 'string' ? input.url : '');
+            if (!url) throw err;
+            let cache;
+            try { cache = await openCache(TX_CACHE_NAME); } catch (_) { cache = null; }
+            if (cache) {
+                const keys = [url];
+                if (revision && revision !== 'main' && url.includes('/resolve/main/')) {
+                    keys.push(url.replace('/resolve/main/', '/resolve/' + revision + '/'));
+                }
+                for (const k of keys) {
+                    let hit;
+                    try { hit = await cache.match(k); } catch (_) { hit = undefined; }
+                    if (hit) return hit;
+                }
+            }
+            throw err;
+        }
+    };
+}
+
 let importGen = 0;
-async function freshTransformers(modelId) {
+async function freshTransformers(modelId, revision) {
     importGen++;
     const mod = await import(CDN_URL + (importGen > 1 ? '#seek-gen-' + importGen : ''));
     const { pipeline: createPipeline, env, AutoTokenizer, AutoConfig } = mod;
@@ -649,6 +716,9 @@ async function freshTransformers(modelId) {
     // base with /onnx/model_*.onnx (plus the .onnx_data sidecar) and
     // fetch()es it from the vault resource URL instead of the HF CDN.
     const isLocalBase = modelId.includes('://') && !modelId.includes('huggingface.co');
+    if (!isLocalBase && typeof caches !== 'undefined' && typeof env.fetch === 'function') {
+        env.fetch = makeOfflineFetch(env.fetch, revision, (n) => caches.open(n));
+    }
     env.allowLocalModels = isLocalBase;
     env.allowRemoteModels = !isLocalBase;
     env.useBrowserCache = !isLocalBase;
@@ -686,7 +756,7 @@ function withTimeout(promise, ms, label) {
 // never creates an ORT session. Idempotent — a second call no-ops.
 async function loadTokenizer(modelId, revision) {
     if (standaloneTokenizer) return { ok: true, cached: true };
-    const { AutoTokenizer } = await freshTransformers(modelId);
+    const { AutoTokenizer } = await freshTransformers(modelId, revision);
     if (!AutoTokenizer) throw new Error('transformers.js export missing AutoTokenizer — API changed?');
     standaloneTokenizer = await AutoTokenizer.from_pretrained(modelId, revision ? { revision } : {});
     return { ok: true, cached: false };
@@ -751,7 +821,7 @@ async function tryWebgpu(modelId, preferredDtype, revision) {
         // model_no_gather_q4 variant doesn't exist (and isn't needed). Load the
         // stock onnx-community file per dtype: model_q4.onnx / model.onnx (fp32).
         try {
-            const loaded = await freshTransformers(modelId);
+            const loaded = await freshTransformers(modelId, revision);
             const { createPipeline, env } = loaded;
             const glue = overrideWebkitGlueForWebgpu(env);
             try {
@@ -815,6 +885,7 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
                     try {
                         const r = await tryWebgpu(modelId, requestedDtype, revision);
                         pipeline = r.pipeline;
+                        standaloneTokenizer = null;
                         // Warmup: one forward pass per (batch_size, seq_len_bucket) pair
                         // forces Dawn to compile all WGSL shaders upfront. Dawn encodes
                         // batch_size into the dispatch grid, so (1,64) and (2,64) are
@@ -940,7 +1011,7 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
     if (typeof Worker === 'function') {
         proxyAttempted = true;
         try {
-            const loaded = await freshTransformers(modelId);
+            const loaded = await freshTransformers(modelId, revision);
             const { createPipeline, env } = loaded;
             wasmGlue = overrideGlueForWasm(env);
             env.backends.onnx.wasm.proxy = true;
@@ -949,6 +1020,7 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
             // 45s, not the parent's 180s: a stuck proxy worker never rejects, and
             // the in-page session below is the path that has to be allowed to run.
             pipeline = await withTimeout(createPipeline('feature-extraction', modelId, proxyOpts), 45000, 'wasm proxy session');
+            standaloneTokenizer = null;
             return {
                 device: 'wasm', dtype: requestedDtype,
                 coldStartMs: performance.now() - t0,
@@ -969,16 +1041,17 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
     // + multithread explicitly disabled (the conservative path the runtime
     // would have picked if detection had worked).
     try {
-        const loaded = await freshTransformers(modelId);
+        const loaded = await freshTransformers(modelId, revision);
         const { createPipeline, env } = loaded;
         wasmGlue = overrideGlueForWasm(env);
         const wasmOpts = { device: 'wasm', dtype: requestedDtype, ...(revision ? { revision } : {}) };
         await withTextOnly(loaded, modelId, revision, wasmOpts);
         pipeline = await createPipeline('feature-extraction', modelId, wasmOpts);
+        standaloneTokenizer = null;
     } catch (e) {
         if (!String(e).includes('no available backend')) throw wasmFail(e);
         try {
-            const loaded = await freshTransformers(modelId);
+            const loaded = await freshTransformers(modelId, revision);
             const { createPipeline, env } = loaded;
             wasmGlue = overrideGlueForWasm(env);
             env.backends.onnx.wasm.simd = false;
@@ -986,6 +1059,7 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
             const simdOpts = { device: 'wasm', dtype: requestedDtype, ...(revision ? { revision } : {}) };
             await withTextOnly(loaded, modelId, revision, simdOpts);
             pipeline = await createPipeline('feature-extraction', modelId, simdOpts);
+            standaloneTokenizer = null;
         } catch (e2) {
             throw wasmFail(e2);
         }
