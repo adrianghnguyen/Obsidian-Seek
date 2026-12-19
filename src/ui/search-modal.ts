@@ -34,6 +34,7 @@ import {
     isInsertableMarkdownFile,
     resolveInsertLinkAliasForMode,
     resolveInsertLinkSubpath,
+    type InsertLinkInEditorOpts,
     type InsertLinkMode,
 } from '../app/insert-link';
 import { applySearchModalSizePx } from './search-modal-size';
@@ -487,6 +488,9 @@ export class SeekSearchModal extends Modal {
         // (so remappable commands' checkCallbacks can target it).
         private onActiveChange?: (active: boolean) => void,
         private persistSettings?: () => Promise<void>,
+        // Optional editor range captured when launched from an editor selection,
+        // so inserting a link replaces the highlighted phrase cleanly.
+        private initialInsertRange?: InsertLinkInEditorOpts,
     ) {
         super(app);
         this.orchestrator = orchestrator;
@@ -552,12 +556,6 @@ export class SeekSearchModal extends Modal {
         this.field.focus();
         this.onActiveChange?.(true);
 
-        // Seed from a deep link (obsidian://seek?query=…). setQuery emits the
-        // field's onQueryChange, which routes through scheduleSearch — the exact
-        // path a keystroke takes, so cold-start gating and inline filters behave
-        // identically to typing it by hand.
-        if (this.initialQuery.trim()) this.field.setQuery(this.initialQuery);
-
         // Version-stale banner slot, fixed between the field and the results. Empty (and
         // CSS-collapsed) unless the index was built under an older Seek version.
         this.bannerSlot = contentEl.createDiv({ cls: 'seek-banner-slot' });
@@ -614,6 +612,15 @@ export class SeekSearchModal extends Modal {
         // opens fade it in when the promise resolves. Input stays live throughout.
         this.field.setModelReady(this.modelReady);
         this.syncFooterStatus();
+
+        // Seed from a deep link (obsidian://seek?query=…) or editor selection.
+        // Runs after resultsEl and footer chrome are mounted, and fires
+        // immediately (0 ms debounce) since the user is not mid-keystroke.
+        if (this.initialQuery.trim()) {
+            this.field.setQuery(this.initialQuery);
+            this.scheduleSearch(this.lastQuery, true);
+        }
+
         if (!this.modelReady) {
             this.modelReadyPromise.then(() => {
                 // The modal may have closed while the model was still loading
@@ -2307,7 +2314,7 @@ export class SeekSearchModal extends Modal {
                 subpath: resolveInsertLinkSubpath(r.heading_path, this.settings),
                 alias,
             });
-            const inserted = insertLinkInEditor(this.app, link);
+            const inserted = insertLinkInEditor(this.app, link, this.initialInsertRange);
             if (!inserted.ok) {
                 new Notice('Seek: no active editor');
                 return;
@@ -2345,7 +2352,7 @@ export class SeekSearchModal extends Modal {
             alias,
         });
 
-        const result = insertLinkInEditor(this.app, link);
+        const result = insertLinkInEditor(this.app, link, this.initialInsertRange);
         if (!result.ok) {
             new Notice('Seek: no active editor');
             return;

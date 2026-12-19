@@ -4,6 +4,10 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+### Added
+
+- **Right-click selection search.** Highlight text in an editor and choose **Search in Seek** from the context menu to open Seek pre-filled with the cleaned phrase (stripping lightweight Markdown formatting while preserving Seek filters), running immediately, and replacing the highlighted text when inserting a link.
+
 ## 1.16.3-beta.3
 
 Beta 1.16.3-beta.3: prevents silent sidecar drops after hidden full reindexes, warns when Obsidian Sync blocks `Seek Index/`, and removes misleading `0 / N · 0%` counts while parked waiting for sync.

@@ -135,6 +135,7 @@ export const CI_TEST_AREAS = {
     'cli-ux': [
         'src/app/cli-handlers.test.ts',
         'src/app/confirm-modal.test.ts',
+        'src/app/editor-selection-search.test.ts',
         'src/app/insert-link.test.ts',
         'src/app/layout-ready.test.ts',
         'src/app/open-target.test.ts',

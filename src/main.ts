@@ -94,6 +94,8 @@ import {
 } from './index/folder-coverage';
 import { SeekSearchModal, type IndexBanner } from './ui/search-modal';
 import { parsePaneType, openFileAtTarget, openBaseAtTarget, type OpenTarget } from './app/open-target';
+import { addSearchSelectionMenuItem } from './app/editor-selection-search';
+import type { InsertLinkInEditorOpts } from './app/insert-link';
 import { SEARCH_MODAL_COMMANDS } from './ui/search-modal-hotkeys';
 import { registerSeekCliHandlers } from './app/cli-handlers';
 import { DriftRecoveryCoordinator } from './app/drift-recovery-coordinator';
@@ -1395,6 +1397,14 @@ export default class SeekPlugin extends Plugin {
             if (params.mode === 'open') void this.openTopResult(query, target);
             else this.openSearchModal(query);
         });
+
+        this.registerEvent(
+            this.app.workspace.on('editor-menu', (menu, editor) => {
+                addSearchSelectionMenuItem(menu, editor, (selection) => {
+                    this.openSearchModal(selection.query, selection.range);
+                });
+            }),
+        );
 
         // Reindex and diagnostics are intentionally NOT palette commands: a full
         // reindex nukes and re-embeds the whole vault (too destructive for a fuzzy
@@ -3427,7 +3437,7 @@ export default class SeekPlugin extends Plugin {
         this.refreshIndexStatusBar();
     }
 
-    private openSearchModal(initialQuery = ''): void {
+    private openSearchModal(initialQuery = '', initialInsertRange?: InsertLinkInEditorOpts): void {
         this.pushTaskContext('search');
         // The user's search intent beats the boot politeness buffer: run the
         // deferred post-layout boot now instead of leaving them waiting for it.
@@ -3454,6 +3464,7 @@ export default class SeekPlugin extends Plugin {
                     this.activeSearchModal = active ? modal : (this.activeSearchModal === modal ? null : this.activeSearchModal);
                 },
                 () => this.saveSettings(),
+                initialInsertRange,
             );
             modal.open();
         } catch (e) {

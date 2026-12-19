@@ -273,6 +273,7 @@ describe('Lifecycle Sequence & Ordering Verification', () => {
             // Workspace active-leaf-change registered for file navigation & debounced modification detection
             const workspaceEvents = h.mockWorkspace.on.mock.calls.map(c => c[0]);
             expect(workspaceEvents).toContain('active-leaf-change');
+            expect(workspaceEvents).toContain('editor-menu');
         });
 
         it('invokes LocalEmbedder.init() asynchronously without blocking onload completion', async () => {
