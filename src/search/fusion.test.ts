@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { hybridFusion, titleMatchBoost, matchTitleAlias, theoreticalNormDense, theoreticalNormBm25, browseOrder, recencyDate, computeRecencyScore, parseDateMs } from './fusion';
+import { hybridFusion, titleMatchBoost, titlePrefixCredit, TITLE_PREFIX_CREDIT, titleFuzzyCredit, TITLE_FUZZY_CREDIT, editDistanceWithin, PARTIAL_TITLE_SCALE, matchTitleAlias, theoreticalNormDense, theoreticalNormBm25, browseOrder, recencyDate, computeRecencyScore, parseDateMs } from './fusion';
 
 describe('titleMatchBoost — token coverage (precision-scaled)', () => {
     const chunk = (note_path: string, aliases?: string[]) => ({ note_path, metadata: { aliases } });
@@ -155,7 +155,72 @@ describe('titleMatchBoost — token coverage (precision-scaled)', () => {
 
         const multiOverlap = titleMatchBoost('spreedly billing reconciliation', [chunk('Spreedly/Billing customers at Spreedly.md')], B)[0];
         expect(multiOverlap).toBeGreaterThan(0);
-        expect(multiOverlap).toBeLessThan(B * 0.5);
+        expect(multiOverlap).toBeLessThan(B * PARTIAL_TITLE_SCALE);
+    });
+
+    describe('title fuzzy (typo tokens, caller-gated, partial credit)', () => {
+        const budget = (tok: string) => (tok === 'plannign' ? 2 : 0);
+        const sdc = chunk('Example/FY27 SDC Planning.md');
+
+        it('a typo token fuzz-matches within its budget for 0.45·L/(L+d) credit', () => {
+            expect(TITLE_FUZZY_CREDIT).toBe(0.45);
+            const out = titleMatchBoost('fy27 plannign', [sdc], B, true, budget);
+            expect(out[0]).toBeCloseTo(B * ((1 + titleFuzzyCredit(8, 2)) / 3), 10);
+        });
+
+        it('no budget (fuzzy off or in-vocab token) keeps the exact gate', () => {
+            expect(titleMatchBoost('fy27 plannign', [sdc], B)[0]).toBe(0);
+            expect(titleMatchBoost('fy27 plannign', [sdc], B, true, () => 0)[0]).toBe(0);
+        });
+
+        it('the clean spelling still outranks the typo', () => {
+            const clean = titleMatchBoost('fy27 planning', [sdc], B)[0];
+            const typo = titleMatchBoost('fy27 plannign', [sdc], B, true, budget)[0];
+            expect(clean).toBeGreaterThan(typo);
+            expect(typo).toBeGreaterThan(0);
+        });
+
+        it('beyond the budget does not match', () => {
+            expect(titleMatchBoost('fy27 plnanign', [sdc], B, true, () => 1)[0]).toBe(0);
+        });
+
+        it('editDistanceWithin is plain Levenshtein with a cap', () => {
+            expect(editDistanceWithin('plannign', 'planning', 2)).toBe(2);
+            expect(editDistanceWithin('kinokunia', 'kinokuniya', 2)).toBe(1);
+            expect(editDistanceWithin('abc', 'xyz', 1)).toBe(2);
+            expect(editDistanceWithin('same', 'same', 1)).toBe(0);
+        });
+    });
+
+    describe('title prefix (typeahead final token, 1-char floor, partial credit)', () => {
+        const title = chunk('Notes/Work/Evolving Infinity Search.md');
+        const P = titlePrefixCredit;
+
+        it('credit follows MiniSearch prefix weighting: 0.375 · L/(L + 0.3·d)', () => {
+            expect(TITLE_PREFIX_CREDIT).toBe(0.375);
+            expect(P(3, 3)).toBeCloseTo(0.375, 10);
+            expect(P(3, 7)).toBeCloseTo(0.375 * 7 / 8.2, 10);
+            expect(P(1, 5)).toBeLessThan(P(4, 5));
+        });
+
+        it('a half-typed final token prefix-matches a title token for partial credit', () => {
+            expect(titleMatchBoost('evolving infini', [title], B)[0]).toBeCloseTo(B * ((1 + P(6, 8)) / 3), 10);
+        });
+
+        it('an exact longer title beats a one-word prefix title ("car")', () => {
+            const out = titleMatchBoost('car', [chunk('N/Cars and bikes.md'), chunk("N/Carboni's.md")], B);
+            expect(out[0]).toBeCloseTo(B / 3, 10);
+            expect(out[0]).toBeGreaterThan(out[1]);
+            expect(out[1]).toBeGreaterThan(0);
+        });
+
+        it('an exact final token outranks a prefix one', () => {
+            const exact = titleMatchBoost('evolving infinity', [title], B)[0];
+            const partial = titleMatchBoost('evolving infini', [title], B)[0];
+            expect(exact).toBeCloseTo(B * (2 / 3), 10);
+            expect(partial).toBeGreaterThan(0);
+            expect(exact).toBeGreaterThan(partial);
+        });
     });
 });
 

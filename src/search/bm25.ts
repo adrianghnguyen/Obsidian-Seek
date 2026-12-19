@@ -123,8 +123,43 @@ export const BM25_COVERAGE_POW = 2 as const;
 // FINISHED; only the final token is plausibly still being typed.
 // Like fuzzy, derived terms score with their own idf, so they're
 // numerator-only against the exact-term bound (fusion clips at 1).
-export const PREFIX_LAST_TOKEN = (term: string, i: number, terms: string[]): boolean =>
-    i === terms.length - 1 && term.length >= 3;
+export const PREFIX_MIN_CHARS_DEFAULT = 3;
+
+export function prefixLastTokenFor(minChars: number) {
+    const min = Math.max(1, Math.floor(minChars));
+    return (term: string, i: number, terms: string[]): boolean =>
+        i === terms.length - 1
+        && term.length >= min
+        && (term.length >= PREFIX_MIN_CHARS_DEFAULT || terms.length > 1);
+}
+
+export const PREFIX_LAST_TOKEN = prefixLastTokenFor(PREFIX_MIN_CHARS_DEFAULT);
+
+const MS_FUZZY_WEIGHT = 0.45;
+const MS_MAX_FUZZY = 6;
+
+function fuzzyMaxDist(spec: SearchOverrides['fuzzy'], term: string, i: number, terms: string[]): number {
+    const fz = typeof spec === 'function' ? spec(term, i, terms) : (spec || false);
+    if (!fz) return 0;
+    const f = fz === true ? 0.2 : fz;
+    return f < 1 ? Math.min(MS_MAX_FUZZY, Math.round(term.length * f)) : f;
+}
+
+type Postings = Map<number, Map<number, number>>;
+interface MiniInternals {
+    _index: {
+        get(term: string): Postings | undefined;
+        atPrefix(prefix: string): Iterable<[string, Postings]>;
+        fuzzyGet(term: string, maxDist: number): Map<string, [Postings, number]>;
+    };
+}
+
+function miniInternals(mini: unknown): MiniInternals | null {
+    const m = mini as Partial<MiniInternals> | null;
+    if (!m || !m._index || typeof m._index.get !== 'function'
+        || typeof m._index.atPrefix !== 'function' || typeof m._index.fuzzyGet !== 'function') return null;
+    return m as MiniInternals;
+}
 
 // Fuzzy typo-tolerance predicate, scaled by TERM length (audit 2026-06-18 §1)
 // with two exemptions. Returns the absolute max edit distance MiniSearch may
@@ -501,25 +536,86 @@ export class MultiFieldBM25 {
     // bare prefix like "rearch") has bound 0 with nonzero derived scores — fusion
     // falls back to /max for that query. Fuzzy side validated on the D&D typo slice
     // (2026-06-09); prefix side on the harness prefix arm (2026-06-10).
-    getQueryBound(query: string, boosts?: Record<string, number>): number {
-        if (!this.mini || !query.trim()) return 0;
+    getQueryBound(
+        query: string,
+        boosts?: Record<string, number>,
+        fuzzy?: SearchOverrides['fuzzy'],
+        prefix?: SearchOverrides['prefix'],
+    ): number {
+        return this.queryBoundAndTerms(query, boosts, fuzzy, prefix).bound;
+    }
+
+    // True when the prefix spec fires for terms[i] and the index holds a longer
+    // term starting with it (the scorer's atPrefix derivation would apply).
+    private hasPrefixExtension(
+        m: MiniInternals,
+        prefix: SearchOverrides['prefix'],
+        term: string, i: number, terms: string[],
+    ): boolean {
+        const px = typeof prefix === 'function' ? prefix(term, i, terms) : prefix === true;
+        if (!px) return false;
+        for (const [t] of m._index.atPrefix(term)) if (t.length > term.length) return true;
+        return false;
+    }
+
+    // One pass for the bound AND the coverage denominator, so the two can never
+    // disagree about which query terms are matchable: `matchable` = the distinct
+    // processed terms with a positive (exact or fuzzy-reached) UB.
+    private queryBoundAndTerms(
+        query: string,
+        boosts: Record<string, number> | undefined,
+        fuzzy: SearchOverrides['fuzzy'],
+        prefix?: SearchOverrides['prefix'],
+    ): { bound: number; matchable: Set<string> } {
+        const matchable = new Set<string>();
+        if (!this.mini || !query.trim()) return { bound: 0, matchable };
         const fieldBoosts = boosts ?? this.fieldBoosts;
         // All-stopword fallback (S2): bound the kept literal terms via the same
         // keep-stopword processing the fallback search uses, so e.g. "will" bounds
         // against the exempt index instead of riding the empirical-/max path.
         const allStopword = isAllStopwordQuery(query);
-        let perTermSum = 0;
         // Canonical stream only (derived:false, tokenize.ts:195-208): additive
         // glue-joined and camelCase recall forms are numerator-only affordances
         // and must not inflate the bound (fusion clips at 1).
+        const terms: string[] = [];
         for (const raw of seekTokenize(query, { derived: false })) {
             const term = allStopword ? keepStopwordsProcessTerm(raw) : processTerm(raw);
-            if (!term) continue;
-            const ub = this.termUpperBound(term, fieldBoosts, allStopword);
-            if (ub <= 0) continue;            // OOV in every field → can't score
-            perTermSum += ub;                 // per-occurrence (mirrors the OR sum)
+            if (term) terms.push(term);
         }
-        return perTermSum;
+        const m = fuzzy && !allStopword ? miniInternals(this.mini) : null;
+        let perTermSum = 0;
+        for (let i = 0; i < terms.length; i++) {
+            const term = terms[i];
+            let ub = this.termUpperBound(term, fieldBoosts, allStopword);
+            // A prefix-eligible OOV term with prefix extensions ("amster" mid-type
+            // before "amsterdam") is scored mainly through those extensions, which
+            // this fuzzy bound doesn't model. Leave it unbounded (and out of the
+            // coverage denominator), so a lone half-typed token keeps the /max
+            // fallback instead of a fuzzy-neighbour bound ("master") that clips the
+            // head to ties.
+            if (ub <= 0 && m && !this.hasPrefixExtension(m, prefix, term, i, terms)) {
+                const maxDist = fuzzyMaxDist(fuzzy, term, i, terms);
+                if (maxDist) {
+                    for (const [t, [, dist]] of m._index.fuzzyGet(term, maxDist)) {
+                        if (!dist) continue;
+                        const w = MS_FUZZY_WEIGHT * t.length / (t.length + dist);
+                        const u = w * this.termUpperBound(t, fieldBoosts, allStopword);
+                        if (u > ub) ub = u;
+                    }
+                }
+            }
+            if (ub <= 0) continue;            // unreachable in every field → can't score
+            perTermSum += ub;                 // per-occurrence (mirrors the OR sum)
+            matchable.add(term);
+        }
+        return { bound: perTermSum, matchable };
+    }
+
+    // Whether `term` (already processed) exists in the index. Used by the
+    // title-gate fuzzy path so only OOV typo tokens fuzz onto title tokens.
+    hasIndexedTerm(term: string): boolean {
+        const m = miniInternals(this.mini);
+        return m ? m._index.get(term) !== undefined : true;
     }
 
     // Max achievable EXACT single-term candidate score for `term` over the live
@@ -636,13 +732,13 @@ export class MultiFieldBM25 {
         const coverage = new Float64Array(this.chunkCount);
         const matchedTermMask = new Uint32Array(this.chunkCount);
         if (!this.mini || !query.trim()) return { scores, coverage, bound: 0, matchedTermMask, totalTerms: 0 };
-        const bound = this.getQueryBound(query, opts?.boosts);
+        const { bound, matchable } = this.queryBoundAndTerms(query, opts?.boosts, opts?.fuzzy, opts?.prefix);
 
-        // Distinct INDEXED canonical query terms = coverage denominator (see
-        // indexedQueryTerms for why OOV and derived recall terms are excluded).
-        // >1 ⇒ a genuine multi-term query where partial matches should be
-        // discounted; ≤1 ⇒ every match covers the whole matchable query (flat 1).
-        const indexedTerms = this.indexedQueryTerms(query);
+        // Distinct MATCHABLE canonical query terms = coverage denominator:
+        // indexed, or OOV but reached by fuzzy derivation. >1 ⇒ a genuine
+        // multi-term query where partial matches should be discounted; ≤1 ⇒
+        // every match covers the whole matchable query (flat 1).
+        const indexedTerms = matchable.size > 0 ? matchable : this.indexedQueryTerms(query);
         const totalTerms = indexedTerms.size;
         const termBit = new Map<string, number>();
         let nextBit = 0;

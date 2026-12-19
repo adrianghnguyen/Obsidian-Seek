@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { depluralize, foldDiacritics, MultiFieldBM25, DEFAULT_FIELD_BOOSTS, PREFIX_LAST_TOKEN, FUZZY_BY_LENGTH, extractPropertiesText, extractHeadingsText, BM25_COVERAGE_POW } from './bm25';
+import { depluralize, foldDiacritics, MultiFieldBM25, DEFAULT_FIELD_BOOSTS, PREFIX_LAST_TOKEN, prefixLastTokenFor, FUZZY_BY_LENGTH, extractPropertiesText, extractHeadingsText, BM25_COVERAGE_POW } from './bm25';
 import type { Chunk } from '../types/types';
 
 function makeChunk(id: string, title: string, content: string, tags: string[] = [], aliases: string[] = []): Chunk {
@@ -1040,5 +1040,59 @@ describe('fitAsync ≡ fit (main-thread-yield refit, issue #5)', () => {
         const { sync, async_, yields } = await fitBoth(corpus(3), undefined, 500);
         expect(yields).toBe(0);
         expect(JSON.stringify(async_.toJSON())).toBe(JSON.stringify(sync.toJSON()));
+    });
+});
+
+describe('prefixLastTokenFor — configurable floor', () => {
+    it('default floor matches PREFIX_LAST_TOKEN', () => {
+        const f = prefixLastTokenFor(3);
+        expect(f('rea', 0, ['rea'])).toBe(true);
+        expect(f('re', 1, ['x', 're'])).toBe(false);
+    });
+
+    it('lower floor expands a short final token only after another token', () => {
+        const f = prefixLastTokenFor(1);
+        expect(f('g', 1, ['andrei', 'g'])).toBe(true);
+        expect(f('g', 0, ['g'])).toBe(false);
+        expect(f('andrei', 0, ['andrei', 'g'])).toBe(false);
+    });
+});
+
+describe('fuzzy-aware score ceiling & hasIndexedTerm', () => {
+    it('includes fuzzy-reached OOV typo term in bound and totalTerms', () => {
+        const bm25 = new MultiFieldBM25();
+        const chunks = [
+            makeChunk('doc-both', 'FY27 Planning', 'FY27 planning roadmap and budget'),
+            makeChunk('doc-fy27-only', 'FY27 Notes', 'FY27 status update'),
+        ];
+        bm25.fit(chunks, new Map(chunks.map(c => [c.chunk_id, c.content])));
+
+        expect(bm25.hasIndexedTerm('planning')).toBe(true);
+        expect(bm25.hasIndexedTerm('plannign')).toBe(false);
+
+        const exactBound = bm25.getQueryBound('fy27');
+        const typoBound = bm25.getQueryBound('fy27 plannign', undefined, FUZZY_BY_LENGTH, PREFIX_LAST_TOKEN);
+        expect(typoBound).toBeGreaterThan(exactBound);
+
+        const res = bm25.getScoresWithCoverage('fy27 plannign', {
+            fuzzy: FUZZY_BY_LENGTH,
+            prefix: PREFIX_LAST_TOKEN,
+        });
+        expect(res.totalTerms).toBe(2);
+        expect(res.bound).toBeCloseTo(typoBound, 10);
+        // doc-fy27-only only matched 1 of 2 matchable terms -> discounted coverage < 1
+        expect(res.coverage[0]).toBeGreaterThan(res.coverage[1]);
+        expect(res.coverage[1]).toBeLessThan(1);
+    });
+
+    it('leaves prefix-eligible OOV term with prefix extensions unbounded', () => {
+        const bm25 = new MultiFieldBM25();
+        const chunks = [
+            makeChunk('a', 'Amsterdam Guide', 'Trip to Amsterdam'),
+            makeChunk('b', 'Master Plan', 'Master notes'),
+        ];
+        bm25.fit(chunks, new Map(chunks.map(c => [c.chunk_id, c.content])));
+        // "amster" has prefix extension "amsterdam" -> stays unbounded (0)
+        expect(bm25.getQueryBound('amster', undefined, FUZZY_BY_LENGTH, PREFIX_LAST_TOKEN)).toBe(0);
     });
 });

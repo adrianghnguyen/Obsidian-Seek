@@ -106,6 +106,7 @@ export const CI_TEST_AREAS = {
         'src/search/bm25.test.ts',
         'src/search/dense-clean.test.ts',
         'src/search/dense-stats.test.ts',
+        'src/search/display-chunk.test.ts',
         'src/search/fusion.test.ts',
         'src/search/pipeline-stage.test.ts',
         'src/search/query-parser.test.ts',

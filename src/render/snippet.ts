@@ -16,7 +16,7 @@ export const SNIPPET_PREVIEW_LIMITS: Record<SnippetPreview, { lines: number; cha
 // link/embed syntax to its display text. Run BEFORE the snippet window is
 // chosen so a query term that exists only inside a URL can't drag the window
 // into the URL and slice the link into unreadable fragments.
-function snippetPlainText(md: string): string {
+export function snippetPlainText(md: string): string {
     return md
         .replace(/!\[\[[^\]]*?\]\]/g, '')
         .replace(/!\[[^\]]*?\]\([^)]*?\)/g, '')

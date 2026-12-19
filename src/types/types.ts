@@ -869,6 +869,10 @@ export const MATCH_STRENGTH_MIN_NOTES = 200;
 
 export interface ScoredChunk extends Chunk {
     score: number;
+    // Set when display-chunk selection (display-chunk.ts) swapped the shown
+    // chunk for a sibling that covers more of the query; click telemetry records
+    // both so rank vs display remain auditable.
+    rank_chunk_id?: string;
     ranking_signals: {
         dense: number;
         bm25: number;

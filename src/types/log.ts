@@ -339,6 +339,9 @@ export interface SearchEntry {
     // is the lexical channel's per-query confidence — the weak-lexical diagnostic.
     // Optional so logs predating the bound norm still parse.
     bm25Bound?: number;
+    // Sibling chunks swapped in for display (display-chunk.ts) without
+    // changing note rank or score.
+    displaySwaps?: Array<{ note_path: string; rank_chunk_id: string; display_chunk_id: string }>;
     // Search-level identifier so click events can be correlated back to
     // the originating search row. Time-based since we don't have a UUID
     // generator hot path and the timestamp+query pair is already unique

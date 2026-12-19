@@ -2,7 +2,7 @@
 // Direct port of python-backend/app/search/fusion.py and the title-boost helper
 // in ranker.py. Coefficients match the live Python backend's defaults.
 
-import { depluralize, ENGLISH_STOPWORDS, foldDiacritics } from './bm25';
+import { depluralize, ENGLISH_STOPWORDS, foldDiacritics, prefixLastTokenFor } from './bm25';
 import { hasCjk, segmentCjkToken, seekTokenize } from './tokenize';
 import type { RecencyKeyChoice } from '../types/types';
 
@@ -365,13 +365,55 @@ function tokenSet(s: string, dropStopwords = false, derived = false): Set<string
 // (0.5) so partial-title hits earn meaningful ranking affinity without triggering
 // scroll-to-top title navigation or overtaking exact known-item title matches.
 export const PARTIAL_TITLE_SCALE = 0.45;
+export const TITLE_PREFIX_MIN_CHARS = 1;
+export const TITLE_PREFIX_CREDIT = 0.375;
 
-// |query ∩ title| / |title| when ALL query tokens are in the title; for
-// multi-word queries where the query adds context words beyond the title
-// (all title content tokens matched, OR >=2 distinct query tokens match the
-// title), returns a damped partial score strictly below PARTIAL_TITLE_SCALE
-// instead of cliffing to 0.
-function coverage(qTokens: Set<string>, title: string): number {
+export function titlePrefixCredit(typedLen: number, completionLen: number): number {
+    const d = Math.max(0, completionLen - typedLen);
+    return TITLE_PREFIX_CREDIT * completionLen / (completionLen + 0.3 * d);
+}
+const titlePrefixEligible = prefixLastTokenFor(TITLE_PREFIX_MIN_CHARS);
+
+export const TITLE_FUZZY_CREDIT = 0.45;
+export function titleFuzzyCredit(titleTokLen: number, dist: number): number {
+    return TITLE_FUZZY_CREDIT * titleTokLen / (titleTokLen + dist);
+}
+export type TitleFuzzy = (tok: string) => number;
+
+// Levenshtein distance when ≤ maxDist, else maxDist + 1 (banded, early exit).
+export function editDistanceWithin(a: string, b: string, maxDist: number): number {
+    const la = a.length, lb = b.length;
+    if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+    let prev = new Array<number>(lb + 1);
+    let cur = new Array<number>(lb + 1);
+    for (let j = 0; j <= lb; j++) prev[j] = j;
+    for (let i = 1; i <= la; i++) {
+        cur[0] = i;
+        let rowMin = i;
+        const ca = a.charCodeAt(i - 1);
+        for (let j = 1; j <= lb; j++) {
+            const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+            const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+            cur[j] = v;
+            if (v < rowMin) rowMin = v;
+        }
+        if (rowMin > maxDist) return maxDist + 1;
+        const t = prev; prev = cur; cur = t;
+    }
+    return prev[lb] <= maxDist ? prev[lb] : maxDist + 1;
+}
+
+// Σcredit / |title| when ALL query tokens are in the title (exact, the final
+// token as a prefix, or a typo token within its fuzzy budget); for multi-word
+// queries where the query adds context words beyond the title (all title
+// content tokens matched, OR >=2 distinct query tokens match the title),
+// returns a damped partial score strictly below PARTIAL_TITLE_SCALE.
+function coverage(
+    qTokens: Set<string>,
+    title: string,
+    prefixTok: string | null = null,
+    fuzzyDist: Map<string, number> | null = null,
+): number {
     const t = tokenSet(title);                // canonical — the precision DENOMINATOR
     if (t.size === 0) return 0;
     // The gate accepts the title's derived forms too (glue-joined compounds,
@@ -381,13 +423,30 @@ function coverage(qTokens: Set<string>, title: string): number {
     // (audit R2 2026-07-02 #2).
     const matchable = tokenSet(title, false, true);
     let inter = 0;
-    for (const tok of qTokens) if (matchable.has(tok)) inter++;
+    let credit = 0;
+    for (const tok of qTokens) {
+        if (matchable.has(tok)) { inter++; credit++; continue; }
+        let best = 0;
+        if (tok === prefixTok) {
+            for (const m of matchable) {
+                if (m.startsWith(tok)) best = Math.max(best, titlePrefixCredit(tok.length, m.length));
+            }
+        }
+        const maxDist = best > 0 ? 0 : (fuzzyDist?.get(tok) ?? 0);
+        if (maxDist > 0) {
+            for (const m of matchable) {
+                const d = editDistanceWithin(tok, m, maxDist);
+                if (d >= 1 && d <= maxDist) best = Math.max(best, titleFuzzyCredit(m.length, d));
+            }
+        }
+        if (best > 0) { inter++; credit += best; }
+    }
     if (inter === 0) return 0;
     if (inter >= qTokens.size) {
         // Clamped: a single derived match (e.g. "gpt4") can cover more canonical
         // title tokens than it counts toward `inter`, which would otherwise let
         // several such matches push the ratio above 1.
-        return Math.min(1, inter / t.size); // full query coverage (known-item gate)
+        return Math.min(1, credit / t.size); // full query coverage (known-item gate)
     }
     // Partial coverage (multi-word query with extra context terms): fire only
     // when EVERY content token of the title is present in the query (e.g.
@@ -402,8 +461,8 @@ function coverage(qTokens: Set<string>, title: string): number {
     let titleHits = 0;
     for (const tok of effectiveTitle) if (qTokens.has(tok)) titleHits++;
     if (titleHits < effectiveTitle.size && inter < 2) return 0;
-    const qCov = inter / qTokens.size;
-    const tPrec = Math.min(1, inter / t.size);
+    const qCov = credit / qTokens.size;
+    const tPrec = Math.min(1, credit / t.size);
     return PARTIAL_TITLE_SCALE * qCov * tPrec;
 }
 
@@ -527,22 +586,45 @@ export function matchNamePrefix(query: string, basename: string, aliases: string
     };
 }
 
-export function titleMatchBoost(query: string, chunks: TitleBoostChunk[], boost = 0.8): Float64Array {
+export function titleMatchBoost(
+    query: string,
+    chunks: TitleBoostChunk[],
+    boost = 0.8,
+    prefix = true,
+    fuzzy?: TitleFuzzy,
+): Float64Array {
     const out = new Float64Array(chunks.length);
     const qTokens = queryTokensForTitleMatch(query);
     if (qTokens.size === 0) return out;
+
+    // Independent of BM25's prefixLastToken: the title floor (1) sits below
+    // BM25's (3) because only title tokens are scanned — no vocab fan-out.
+    const qList = [...qTokens];
+    const prefixTok = prefix && titlePrefixEligible(qList[qList.length - 1], qList.length - 1, qList)
+        ? qList[qList.length - 1]
+        : null;
+
+    // Per-query fuzzy budgets, resolved once (the caller's predicate may consult
+    // the lexical index). null when fuzzy is off or no token is eligible.
+    let fuzzyDist: Map<string, number> | null = null;
+    if (fuzzy) {
+        for (const tok of qList) {
+            const d = fuzzy(tok);
+            if (d > 0) (fuzzyDist ??= new Map()).set(tok, d);
+        }
+    }
 
     for (let i = 0; i < chunks.length; i++) {
         const notePath = chunks[i].note_path ?? '';
         let basename = notePath.split('/').pop() ?? '';
         if (basename.endsWith('.md')) basename = basename.slice(0, -3);
 
-        let best = coverage(qTokens, basename);
+        let best = coverage(qTokens, basename, prefixTok, fuzzyDist);
 
         const aliases = chunks[i].metadata?.aliases;
         if (best < 1 && Array.isArray(aliases)) {
             for (const alias of aliases) {
-                best = Math.max(best, coverage(qTokens, String(alias)));
+                best = Math.max(best, coverage(qTokens, String(alias), prefixTok, fuzzyDist));
                 if (best >= 1) break;
             }
         }

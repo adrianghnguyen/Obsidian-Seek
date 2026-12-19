@@ -88,8 +88,9 @@ import {
     literalPassageTerms,
     type TextSearchMode,
 } from './text-search-mode';
-import { makeSnippet, SNIPPET_PREVIEW_LIMITS } from '../render/snippet';
-import { buildPassageTerms } from '../render/passage';
+import { makeSnippet, snippetPlainText, SNIPPET_PREVIEW_LIMITS } from '../render/snippet';
+import { buildPassageTerms, type PassageTerm } from '../render/passage';
+import { pickDisplayChunk, DISPLAY_POOL_DEPTH } from './display-chunk';
 import { enumerateNumberPropertyNames } from './prop-types';
 import { cleanDenseText } from './dense-clean';
 import {
@@ -1108,6 +1109,13 @@ export class SearchQuery {
                 recencyHalfLifeDays: recencyOverride?.halfLifeDays ?? this.settings.recencyHalfLifeDays,
                 recencyKey: this.settings.recencyKey,
                 createdProp: this.settings.createdProp,
+                ...(this.settings.fuzzyEnabled && this.cacheManager.bm25Cache && {
+                    titleFuzzy: (tok: string) => {
+                        const cache = this.cacheManager.bm25Cache;
+                        if (!cache || cache.hasIndexedTerm(tok)) return 0;
+                        return FUZZY_BY_LENGTH(tok) || 0;
+                    },
+                }),
             };
             const lexUnion = new Set<number>();
             for (const i of bm25TopIdx) lexUnion.add(i);
@@ -1234,6 +1242,13 @@ export class SearchQuery {
             recencyHalfLifeDays: recencyOverride?.halfLifeDays ?? this.settings.recencyHalfLifeDays,
             recencyKey: this.settings.recencyKey,
             createdProp: this.settings.createdProp,
+            ...(this.settings.fuzzyEnabled && this.cacheManager.bm25Cache && {
+                titleFuzzy: (tok: string) => {
+                    const cache = this.cacheManager.bm25Cache;
+                    if (!cache || cache.hasIndexedTerm(tok)) return 0;
+                    return FUZZY_BY_LENGTH(tok) || 0;
+                },
+            }),
         };
         const fusionStart = performance.now();
         const rankPoolSize = candidateChunks.length;
@@ -1269,6 +1284,10 @@ export class SearchQuery {
         const snippetChars = SNIPPET_PREVIEW_LIMITS[this.settings.snippetPreview].chars;
         const passageTerms = buildPassageTerms(
             cleanedQuery, t => this.cacheManager.bm25Cache?.termDocFraction(t) ?? 0);
+        // Display-only: show the sibling chunk that covers more of the query
+        // (display-chunk.ts). Rank, score, and signals stay the ranking chunk's.
+        const displaySwaps = await this.selectDisplayChunks(results, rankedPool, passageTerms);
+        throwIfAborted();
         for (const r of results) r.snippet = makeSnippet(r.content, passageTerms, snippetChars);
         const snippetMs = performance.now() - snippetStart;
 
@@ -1323,6 +1342,7 @@ export class SearchQuery {
             recencyWeight: rankConfig.recencyEpsilon,
             recencyKey: rankConfig.recencyKey,
             bm25Coverage: applyCoverage,
+            ...(displaySwaps.length > 0 && { displaySwaps }),
             prefixLastToken: this.settings.prefixLastToken,
             synonymExpansion: synEnabled,
             searchableProperties: this.settings.searchableProperties,
@@ -1341,5 +1361,41 @@ export class SearchQuery {
 
         void breakdown;
         return { results, entry };
+    }
+
+    // Swap a result's displayed chunk to a sibling from the same fused pool when
+    // the sibling covers strictly more query terms (display-chunk.ts). .base
+    // results are skipped because their heading_path selects a view. Keeps
+    // score, ranking_signals, and note rank untouched, recording rank_chunk_id.
+    private async selectDisplayChunks(
+        results: ScoredChunk[],
+        rankedPool: ScoredChunk[],
+        terms: PassageTerm[],
+    ): Promise<Array<{ note_path: string; rank_chunk_id: string; display_chunk_id: string }>> {
+        const swaps: Array<{ note_path: string; rank_chunk_id: string; display_chunk_id: string }> = [];
+        if (terms.length === 0) return swaps;
+        const byPath = new Map<string, ScoredChunk[]>();
+        for (const r of results) if (!r.note_path.endsWith('.base')) byPath.set(r.note_path, []);
+        for (const c of rankedPool.slice(0, DISPLAY_POOL_DEPTH)) byPath.get(c.note_path)?.push(c);
+        const rankIds = new Set(results.map(r => r.chunk_id));
+        const need = [...byPath.values()].flat().filter(c => !rankIds.has(c.chunk_id));
+        if (need.length === 0) return swaps;
+        const bodies = await this.store.getBodiesByIds(need.map(c => c.chunk_id));
+        const sibs = new Map<string, ScoredChunk>();
+        need.forEach((c, i) => {
+            const b = bodies[i];
+            if (b != null) sibs.set(c.chunk_id, { ...c, content: b });
+        });
+        for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            const pool = byPath.get(r.note_path);
+            if (!pool) continue;
+            const siblings = pool.flatMap(c => sibs.get(c.chunk_id) ?? []);
+            const d = pickDisplayChunk(r, siblings, terms, snippetPlainText);
+            if (d === r) continue;
+            results[i] = { ...d, score: r.score, ranking_signals: r.ranking_signals, rank_chunk_id: r.chunk_id };
+            swaps.push({ note_path: r.note_path, rank_chunk_id: r.chunk_id, display_chunk_id: d.chunk_id });
+        }
+        return swaps;
     }
 }

@@ -353,11 +353,13 @@ describe('Search Pipeline Stage Sequencing', () => {
         const { results } = await s.orch.search('architecture search pipeline', topK);
 
         expect(results.length).toBe(topK);
-        // getBodiesByIds was called exactly once for final result hydration
-        expect(requestedIds.length).toBe(1);
-        // Exactly topK ids were requested, matching the result chunk_ids
+        // getBodiesByIds is called once for top-K result hydration, plus at most
+        // one batched read for sibling display-chunk candidates.
+        expect(requestedIds.length).toBeGreaterThanOrEqual(1);
+        expect(requestedIds.length).toBeLessThanOrEqual(2);
+        // First hydration batch requests exactly topK ranking chunk_ids
         expect(requestedIds[0].length).toBe(topK);
-        expect(requestedIds[0]).toEqual(results.map(r => r.chunk_id));
+        expect(requestedIds[0]).toEqual(results.map(r => r.rank_chunk_id ?? r.chunk_id));
 
         // All returned results have non-empty hydrated content and snippet
         for (const res of results) {
