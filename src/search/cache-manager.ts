@@ -425,6 +425,7 @@ export class CacheManager {
                 this.taskCtx?.pop('bm25-warm');
             }
         }
+        if (this.settings.bm25f) this.bm25Cache?.warmBm25f();
         if (this.settings.synonymExpansion && !this.synonymCache) {
             this.synonymCache = buildSynonymMap(orderedChunks, t => this.bm25Cache!.termDocFraction(t));
         }

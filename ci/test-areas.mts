@@ -104,6 +104,7 @@ export const CI_TEST_AREAS = {
         'src/search/bm25-persist.test.ts',
         'src/search/bm25-text.test.ts',
         'src/search/bm25.test.ts',
+        'src/search/bm25f.test.ts',
         'src/search/commit-retry.test.ts',
         'src/search/dense-clean.test.ts',
         'src/search/dense-stats.test.ts',

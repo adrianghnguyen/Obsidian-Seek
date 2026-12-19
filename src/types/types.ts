@@ -387,6 +387,8 @@ export interface SeekSettings {
     // Hidden (no settings-tab control), same posture as synonymExpansion.
     // Stage-1 phrase-trigger expansion from piped-link displays.
     synonymsV2: boolean;
+    /** Opt-in BM25F lexical scoring (Robertson-Zaragoza-Taylor). Default OFF. */
+    bm25f: boolean;
 
     // Searchable properties — index frontmatter property VALUES as a 6th BM25
     // field (boost 2.0, bm25.ts) so plain query words match structured
@@ -703,6 +705,7 @@ export const DEFAULT_SETTINGS: SeekSettings = {
     prefixLastToken: true,     // last-token prefix expansion ON by default; +0.0064 personal nDCG, stress sets clean; see field comment
     synonymExpansion: true,    // ON (hidden) per the 2026-06-19 ratification; alias-dictionary query expansion (Lr↔Lightroom); BM25-dict refit, no reindex — see field comment
     synonymsV2: false,         // OFF: Stage-1 phrase-trigger expansion from piped-link displays; new key, Object.assign backfills
+    bm25f: false,              // OFF by default: opt-in BM25F field model (Settings → Advanced / seek:search bm25f=true)
     searchableProperties: true, // frontmatter values as a BM25 field; ON as of 2026-06-25 — My-Vault channel eval measured +0.05 nDCG@10 (place-note recall: austin 22→3, zurich 33→7; combo_eval). Migrated on via rev 7; see field comment
     headingsField: true,       // ON (hidden) per the 2026-06-19 ratification; heading path as a BM25 field; BM25 refit, no reindex — see field comment
     boostedBm25: false,        // "Boosted BM25" preset (aliases 9 / tags 2 / headings 4); OFF — superseded by bm25FieldBoostOverrides when set; see field comment

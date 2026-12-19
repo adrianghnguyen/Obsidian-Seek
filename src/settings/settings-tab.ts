@@ -1690,6 +1690,17 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
             })();
         });
 
+        // BM25F lexical scoring (opt-in)
+        new Setting(adv)
+            .setName('BM25F lexical scoring (experimental)')
+            .setDesc('Merges weighted field term frequencies before saturation instead of scoring each field independently. Leave off for the default hybrid ranking.')
+            .addToggle(t => t
+                .setValue(this.s.bm25f)
+                .onChange(async v => {
+                    this.s.bm25f = v;
+                    await this.save();
+                }));
+
         this.renderBm25FieldWeights(adv);
     }
 

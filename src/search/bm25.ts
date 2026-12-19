@@ -28,6 +28,10 @@
 //     2026-06-10 — see PREFIX_LAST_TOKEN below for the eval rationale.
 
 import MiniSearch, { type Options } from 'minisearch';
+import {
+    BM25F_PARAMS, Bm25fScratch, bm25fFieldB, bm25fFieldWeight, bm25fParamsKey, bm25fScoreTerm,
+    type Bm25fFieldStats, type Bm25fParams,
+} from './bm25f';
 
 // Content hash of the analyzer sources (bm25.ts + tokenize.ts + prop-normalize.ts
 // + the MiniSearch version), injected by esbuild's `define`. It identifies the
@@ -135,6 +139,7 @@ export function prefixLastTokenFor(minChars: number) {
 
 export const PREFIX_LAST_TOKEN = prefixLastTokenFor(PREFIX_MIN_CHARS_DEFAULT);
 
+const MS_PREFIX_WEIGHT = 0.375;
 const MS_FUZZY_WEIGHT = 0.45;
 const MS_MAX_FUZZY = 6;
 
@@ -151,14 +156,35 @@ interface MiniInternals {
         get(term: string): Postings | undefined;
         atPrefix(prefix: string): Iterable<[string, Postings]>;
         fuzzyGet(term: string, maxDist: number): Map<string, [Postings, number]>;
+        [Symbol.iterator](): Iterator<[string, Postings]>;
     };
+    _fieldIds: Record<string, number>;
+    _documentIds: Map<number, string>;
+    _idToShortId: Map<string, number>;
+    _documentCount: number;
+    _nextId: number;
+}
+
+function popcount32(x: number): number {
+    x = x - ((x >>> 1) & 0x55555555);
+    x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+    return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24);
 }
 
 function miniInternals(mini: unknown): MiniInternals | null {
     const m = mini as Partial<MiniInternals> | null;
     if (!m || !m._index || typeof m._index.get !== 'function'
-        || typeof m._index.atPrefix !== 'function' || typeof m._index.fuzzyGet !== 'function') return null;
+        || typeof m._index.atPrefix !== 'function' || typeof m._index.fuzzyGet !== 'function'
+        || !m._fieldIds || !(m._documentIds instanceof Map) || !(m._idToShortId instanceof Map)
+        || typeof m._documentCount !== 'number' || typeof m._nextId !== 'number') return null;
     return m as MiniInternals;
+}
+
+interface Bm25fState {
+    len: Float64Array[];        // by fieldId, indexed by short id
+    lenSum: number[];           // by fieldId, over live docs
+    rowOf: Int32Array;          // short id → frame row; -2 = live but unplaced; -1 = dead
+    rowsDirty: boolean;
 }
 
 // Fuzzy typo-tolerance predicate, scaled by TERM length (audit 2026-06-18 §1)
@@ -209,6 +235,8 @@ export interface SearchOverrides {
         weight: number;
         phraseMates?: Array<{ mate: string; sources: string[] }>;
     };
+    /** Opt-in BM25F field model (bm25f.ts). Absent ⇒ legacy per-field-sum path. */
+    bm25f?: Bm25fParams;
 }
 
 
@@ -271,6 +299,10 @@ export class MultiFieldBM25 {
     // vacuum) so the bound always reflects live postings; a fresh search-based
     // recompute then honors discard() tombstones synchronously, no vacuum needed.
     private termUpperBounds = new Map<string, number>();
+    private bm25fUpperBounds = new Map<string, Map<string, number>>();
+    private bf: Bm25fState | null = null;
+    private readonly bfScratch = new Bm25fScratch();
+    private warnedBm25fInternals = false;
     // Cumulative 'version_conflict' warnings from MiniSearch (see the logger in
     // buildMiniOptions): a removeExact() whose reconstructed doc disagreed with
     // what was indexed. removeExact snapshots this around mini.remove() to report
@@ -332,7 +364,8 @@ export class MultiFieldBM25 {
         this.mapChunkIds(chunks);
         const mini = new MiniSearch<IndexedDoc>(this.buildMiniOptions(this.withProps, this.withHeadings));
         this.mini = mini;
-        this.termUpperBounds.clear();   // fresh index → drop memoized per-term UBs
+        this.clearBounds();   // fresh index → drop memoized per-term UBs
+        this.bf = null;       // BM25F lengths rebuild lazily from the new postings
         return { mini, docs: chunks.map(c => this.buildDoc(c, bodies.get(c.chunk_id) ?? '')) };
     }
 
@@ -478,7 +511,8 @@ export class MultiFieldBM25 {
         this.withHeadings = opts?.headingsField === true;
         this.mapChunkIds(chunks);
         this.mini = MiniSearch.loadJSON<IndexedDoc>(json, this.buildMiniOptions(this.withProps, this.withHeadings));
-        this.termUpperBounds.clear();   // loaded index → drop any memoized UBs
+        this.clearBounds();   // loaded index → drop any memoized UBs
+        this.bf = null;       // BM25F lengths are not persisted: rebuilt from the loaded postings
         return this;
     }
 
@@ -545,8 +579,9 @@ export class MultiFieldBM25 {
         boosts?: Record<string, number>,
         fuzzy?: SearchOverrides['fuzzy'],
         prefix?: SearchOverrides['prefix'],
+        bm25f?: Bm25fParams,
     ): number {
-        return this.queryBoundAndTerms(query, boosts, fuzzy, prefix).bound;
+        return this.queryBoundAndTerms(query, boosts, fuzzy, prefix, bm25f).bound;
     }
 
     // True when the prefix spec fires for terms[i] and the index holds a longer
@@ -570,6 +605,7 @@ export class MultiFieldBM25 {
         boosts: Record<string, number> | undefined,
         fuzzy: SearchOverrides['fuzzy'],
         prefix?: SearchOverrides['prefix'],
+        bm25f?: Bm25fParams,
     ): { bound: number; matchable: Set<string> } {
         const matchable = new Set<string>();
         if (!this.mini || !query.trim()) return { bound: 0, matchable };
@@ -586,11 +622,14 @@ export class MultiFieldBM25 {
             const term = allStopword ? keepStopwordsProcessTerm(raw) : processTerm(raw);
             if (term) terms.push(term);
         }
+        const ubOf = (t: string): number => bm25f
+            ? this.bm25fUpperBound(t, bm25f)
+            : this.termUpperBound(t, fieldBoosts, allStopword);
         const m = fuzzy && !allStopword ? miniInternals(this.mini) : null;
         let perTermSum = 0;
         for (let i = 0; i < terms.length; i++) {
             const term = terms[i];
-            let ub = this.termUpperBound(term, fieldBoosts, allStopword);
+            let ub = ubOf(term);
             // A prefix-eligible OOV term with prefix extensions ("amster" mid-type
             // before "amsterdam") is scored mainly through those extensions, which
             // this fuzzy bound doesn't model. Leave it unbounded (and out of the
@@ -603,7 +642,7 @@ export class MultiFieldBM25 {
                     for (const [t, [, dist]] of m._index.fuzzyGet(term, maxDist)) {
                         if (!dist) continue;
                         const w = MS_FUZZY_WEIGHT * t.length / (t.length + dist);
-                        const u = w * this.termUpperBound(t, fieldBoosts, allStopword);
+                        const u = w * ubOf(t);
                         if (u > ub) ub = u;
                     }
                 }
@@ -613,6 +652,275 @@ export class MultiFieldBM25 {
             matchable.add(term);
         }
         return { bound: perTermSum, matchable };
+    }
+
+    private clearBounds(): void {
+        this.termUpperBounds.clear();
+        this.bm25fUpperBounds.clear();
+    }
+
+    bm25fUpperBound(term: string, p: Bm25fParams = BM25F_PARAMS): number {
+        const m = miniInternals(this.mini);
+        if (!m) return 0;
+        const pk = bm25fParamsKey(p);
+        let memo = this.bm25fUpperBounds.get(pk);
+        if (!memo) {
+            if (this.bm25fUpperBounds.size >= 8) {
+                this.bm25fUpperBounds.delete(this.bm25fUpperBounds.keys().next().value as string);
+            }
+            memo = new Map();
+            this.bm25fUpperBounds.set(pk, memo);
+        }
+        const hit = memo.get(term);
+        if (hit !== undefined) return hit;
+        let mx = 0;
+        const data = m._index.get(term);
+        if (data) {
+            const st = this.bm25fState(m);
+            const n = bm25fScoreTerm(data, this.bm25fFieldStats(m, st, p), st.rowOf,
+                m._documentCount, p.k1, p.d, this.bfScratch);
+            const sc = this.bfScratch.score;
+            for (let i = 0; i < n; i++) if (sc[i] > mx) mx = sc[i];
+        }
+        memo.set(term, mx);
+        return mx;
+    }
+
+    bm25fTermScores(term: string, p: Bm25fParams = BM25F_PARAMS): Float64Array {
+        const out = new Float64Array(this.chunkCount);
+        const m = miniInternals(this.mini);
+        const data = m?._index.get(term);
+        if (!m || !data) return out;
+        const st = this.bm25fState(m);
+        const n = bm25fScoreTerm(data, this.bm25fFieldStats(m, st, p), st.rowOf,
+            m._documentCount, p.k1, p.d, this.bfScratch);
+        const { touched, score } = this.bfScratch;
+        for (let i = 0; i < n; i++) {
+            const row = st.rowOf[touched[i]];
+            if (row >= 0) out[row] = score[i];
+        }
+        return out;
+    }
+
+    bm25fStats(): { n: number; avgLen: Record<string, number>; lenOf(row: number, field: string): number } | null {
+        const m = miniInternals(this.mini);
+        if (!m) return null;
+        const st = this.bm25fState(m);
+        const n = m._documentCount;
+        const avgLen: Record<string, number> = {};
+        for (const [field, fid] of Object.entries(m._fieldIds)) avgLen[field] = n > 0 ? st.lenSum[fid] / n : 0;
+        const sidOfRow = new Map<number, number>();
+        for (let sid = 0; sid < st.rowOf.length; sid++) if (st.rowOf[sid] >= 0) sidOfRow.set(st.rowOf[sid], sid);
+        return {
+            n, avgLen,
+            lenOf: (row, field) => {
+                const sid = sidOfRow.get(row);
+                const fid = m._fieldIds[field];
+                return sid === undefined || fid === undefined ? 0 : st.len[fid][sid];
+            },
+        };
+    }
+
+    warmBm25f(): void {
+        const m = miniInternals(this.mini);
+        if (m) this.bm25fState(m);
+    }
+
+    private bm25fState(m: MiniInternals): Bm25fState {
+        let st = this.bf;
+        if (!st) {
+            st = this.buildBm25fLengths(m);
+            this.bf = st;
+        }
+        if (st.rowsDirty) this.rebuildBm25fRows(m, st);
+        this.bfScratch.ensure(m._nextId);
+        return st;
+    }
+
+    private buildBm25fLengths(m: MiniInternals): Bm25fState {
+        const nf = Object.keys(m._fieldIds).length;
+        const cap = m._nextId;
+        const alive = new Uint8Array(cap);
+        for (const sid of m._documentIds.keys()) if (sid < cap) alive[sid] = 1;
+        const len: Float64Array[] = [];
+        const lenSum: number[] = [];
+        for (let f = 0; f < nf; f++) { len.push(new Float64Array(cap)); lenSum.push(0); }
+        for (const [, data] of m._index) {
+            for (const [fid, docs] of data) {
+                const L = len[fid];
+                if (!L) continue;
+                let s = 0;
+                for (const [sid, tf] of docs) {
+                    if (alive[sid] !== 1) continue;
+                    L[sid] += tf;
+                    s += tf;
+                }
+                lenSum[fid] += s;
+            }
+        }
+        return { len, lenSum, rowOf: new Int32Array(0), rowsDirty: true };
+    }
+
+    private rebuildBm25fRows(m: MiniInternals, st: Bm25fState): void {
+        const cap = m._nextId;
+        const rowOf = st.rowOf.length >= cap ? st.rowOf : new Int32Array(Math.max(cap, Math.ceil(st.rowOf.length * 1.5)));
+        rowOf.fill(-1);
+        for (const [sid, ext] of m._documentIds) {
+            const row = this.idToIdx.get(ext);
+            rowOf[sid] = row === undefined ? -2 : row;
+        }
+        st.rowOf = rowOf;
+        st.rowsDirty = false;
+    }
+
+    private bm25fFieldStats(m: MiniInternals, st: Bm25fState, p: Bm25fParams): Array<Bm25fFieldStats | undefined> {
+        const n = m._documentCount;
+        const out: Array<Bm25fFieldStats | undefined> = [];
+        for (const [field, fid] of Object.entries(m._fieldIds)) {
+            const avg = n > 0 ? st.lenSum[fid] / n : 0;
+            out[fid] = {
+                weight: bm25fFieldWeight(p, field),
+                b: bm25fFieldB(p, field),
+                avg: avg || 1,
+                len: st.len[fid],
+            };
+        }
+        return out;
+    }
+
+    private bm25fForget(id: string): void {
+        const st = this.bf;
+        if (!st) return;
+        st.rowsDirty = true;
+        const m = miniInternals(this.mini);
+        const sid = m?._idToShortId.get(id);
+        if (sid === undefined) return;
+        for (let f = 0; f < st.len.length; f++) {
+            const L = st.len[f];
+            if (sid < L.length) {
+                st.lenSum[f] -= L[sid];
+                L[sid] = 0;
+            }
+        }
+    }
+
+    private bm25fLearn(id: string, doc: IndexedDoc): void {
+        const st = this.bf;
+        if (!st) return;
+        st.rowsDirty = true;
+        const m = miniInternals(this.mini);
+        const sid = m?._idToShortId.get(id);
+        if (!m || sid === undefined) return;
+        for (let f = 0; f < st.len.length; f++) {
+            if (st.len[f].length <= sid) {
+                const grown = new Float64Array(Math.max(sid + 1, Math.ceil(st.len[f].length * 1.5), 64));
+                grown.set(st.len[f]);
+                st.len[f] = grown;
+            }
+        }
+        for (const [field, fid] of Object.entries(m._fieldIds)) {
+            const v = (doc as unknown as Record<string, unknown>)[field];
+            if (v == null || !st.len[fid]) continue;
+            let count = 0;
+            for (const tok of seekTokenize(String(v))) if (processTerm(tok, field)) count++;
+            st.len[fid][sid] = count;
+            st.lenSum[fid] += count;
+        }
+    }
+
+    private scoreBm25f(
+        query: string,
+        p: Bm25fParams,
+        m: MiniInternals,
+        q: {
+            processTerm: (raw: string) => string | string[] | null;
+            fuzzy: SearchOverrides['fuzzy'];
+            prefix: SearchOverrides['prefix'];
+            m2s: Map<string, string[]> | undefined;
+            synWeight: number;
+            totalTerms: number;
+        },
+        scores: Float64Array,
+        coverage: Float64Array,
+        matchedTermMask: Uint32Array,
+    ): void {
+        const st = this.bm25fState(m);
+        const fields = this.bm25fFieldStats(m, st, p);
+        const scratch = this.bfScratch;
+        const nDocs = m._documentCount;
+        const rowOf = st.rowOf;
+
+        const terms: string[] = [];
+        for (const raw of seekTokenize(query)) {
+            const t = q.processTerm(raw);
+            if (Array.isArray(t)) { for (const x of t) if (x) terms.push(x); }
+            else if (t) terms.push(t);
+        }
+
+        const slotOf = new Map<string, number>();
+        const slot = (src: string): number => {
+            let s = slotOf.get(src);
+            if (s === undefined) { s = slotOf.size; slotOf.set(src, s); }
+            return s;
+        };
+        const overflow = new Map<number, Set<number>>();
+        const hitRows: number[] = [];
+
+        const apply = (data: Postings | undefined, weight: number, slots: number[]): void => {
+            if (!data) return;
+            const n = bm25fScoreTerm(data, fields, rowOf, nDocs, p.k1, p.d, scratch);
+            const { touched, score } = scratch;
+            for (let i = 0; i < n; i++) {
+                const s = score[i];
+                if (!(s > 0)) continue;
+                const row = rowOf[touched[i]];
+                if (row < 0) continue;
+                if (scores[row] === 0) hitRows.push(row);
+                scores[row] += weight * s;
+                for (const sl of slots) {
+                    if (sl < 31) matchedTermMask[row] |= 1 << sl;
+                    else {
+                        let set = overflow.get(row);
+                        if (!set) { set = new Set(); overflow.set(row, set); }
+                        set.add(sl);
+                    }
+                }
+            }
+        };
+
+        for (let i = 0; i < terms.length; i++) {
+            const term = terms[i];
+            const px = typeof q.prefix === 'function' ? q.prefix(term, i, terms) : q.prefix === true;
+            const termBoost = q.m2s?.has(term) ? q.synWeight : 1;
+            const slots = (q.m2s?.get(term) ?? [term]).map(slot);
+
+            apply(m._index.get(term), termBoost, slots);
+            let fuzzyMatches: Map<string, [Postings, number]> | undefined;
+            const maxDist = fuzzyMaxDist(q.fuzzy, term, i, terms);
+            if (maxDist) fuzzyMatches = m._index.fuzzyGet(term, maxDist);
+            if (px) {
+                for (const [t, data] of m._index.atPrefix(term)) {
+                    const dist = t.length - term.length;
+                    if (!dist) continue;
+                    fuzzyMatches?.delete(t);
+                    apply(data, termBoost * MS_PREFIX_WEIGHT * t.length / (t.length + 0.3 * dist), slots);
+                }
+            }
+            if (fuzzyMatches) {
+                for (const [t, [data, dist]] of fuzzyMatches) {
+                    if (!dist) continue;
+                    apply(data, termBoost * MS_FUZZY_WEIGHT * t.length / (t.length + dist), slots);
+                }
+            }
+        }
+
+        const total = q.totalTerms;
+        for (const row of hitRows) {
+            let cnt = popcount32(matchedTermMask[row]);
+            const extra = overflow.get(row);
+            if (extra) cnt += extra.size;
+            coverage[row] = total > 1 ? Math.min(1, cnt / total) : 1;
+        }
     }
 
     // Whether `term` (already processed) exists in the index. Used by the
@@ -736,7 +1044,14 @@ export class MultiFieldBM25 {
         const coverage = new Float64Array(this.chunkCount);
         const matchedTermMask = new Uint32Array(this.chunkCount);
         if (!this.mini || !query.trim()) return { scores, coverage, bound: 0, matchedTermMask, totalTerms: 0 };
-        const { bound, matchable } = this.queryBoundAndTerms(query, opts?.boosts, opts?.fuzzy, opts?.prefix);
+        const bfParams = opts?.bm25f;
+        const bfMini = bfParams ? miniInternals(this.mini) : null;
+        if (bfParams && !bfMini && !this.warnedBm25fInternals) {
+            this.warnedBm25fInternals = true;
+            console.warn('[seek] BM25F: MiniSearch internals unavailable; using the per-field BM25 path');
+        }
+        const bm25f = bfMini ? bfParams : undefined;
+        const { bound, matchable } = this.queryBoundAndTerms(query, opts?.boosts, opts?.fuzzy, opts?.prefix, bm25f);
 
         // Distinct MATCHABLE canonical query terms = coverage denominator:
         // indexed, or OOV but reached by fuzzy derivation. >1 ⇒ a genuine
@@ -833,6 +1148,18 @@ export class MultiFieldBM25 {
         // the v0.0.1 contract (every chunk gets a score; misses are 0).
         // The `cond && {key}` spreads are no-ops when the override is absent,
         // so an empty object falls through to the baked-in defaults.
+        if (bm25f && bfMini) {
+            this.scoreBm25f(query, bm25f, bfMini, {
+                processTerm: synProcessTerm ?? (allStopword ? keepStopwordsProcessTerm : processTerm),
+                fuzzy: fuzzyOverride,
+                prefix: opts?.prefix,
+                m2s,
+                synWeight,
+                totalTerms,
+            }, scores, coverage, matchedTermMask);
+            return { scores, coverage, bound, matchedTermMask, totalTerms };
+        }
+
         const results = this.mini.search(query, {
             ...(opts?.boosts && { boost: opts.boosts }),
             ...(fuzzyOverride !== undefined && { fuzzy: fuzzyOverride }),
@@ -936,8 +1263,10 @@ export class MultiFieldBM25 {
         if (!this.mini) throw new Error('MultiFieldBM25.add() before fit()');
         const row = this.chunkCount;
         if (!this.idToIdx.has(chunk.chunk_id) && this.mini.has(chunk.chunk_id)) this.mini.discard(chunk.chunk_id);
-        this.mini.add(this.buildDoc(chunk, body));
-        this.termUpperBounds.clear();   // corpus changed → recompute UBs on next bound
+        const doc = this.buildDoc(chunk, body);
+        this.mini.add(doc);
+        this.bm25fLearn(chunk.chunk_id, doc);
+        this.clearBounds();   // corpus changed → recompute UBs on next bound
         this.idToIdx.set(chunk.chunk_id, row);
         this.chunkCount = row + 1;
         return row;
@@ -956,11 +1285,12 @@ export class MultiFieldBM25 {
     remove(id: string): void {
         if (!this.mini || !this.idToIdx.has(id)) return;
         this.idToIdx.delete(id);
+        this.bm25fForget(id);
         try { this.mini.discard(id); } catch { /* ghost posting from a tolerant load — already absent */ }
         // Drop memoized UBs: the next getQueryBound re-searches the live index,
         // whose results already exclude the discarded doc — so the bound honors
         // this tombstone synchronously, with no vacuum (the incremental contract).
-        this.termUpperBounds.clear();
+        this.clearBounds();
     }
 
     // Exact synchronous removal (issue #5): remove a chunk's postings IMMEDIATELY
@@ -989,7 +1319,8 @@ export class MultiFieldBM25 {
         const id = chunk.chunk_id;
         if (!this.mini || !this.idToIdx.has(id)) return 'noop';
         this.idToIdx.delete(id);
-        this.termUpperBounds.clear();
+        this.bm25fForget(id);
+        this.clearBounds();
         // The blob-missing tolerance (see remove()): an id tracked by the live
         // row space but absent from a tolerantly-loaded blob's postings. Checked
         // EXPLICITLY rather than via catch — MiniSearch only throws before
@@ -1023,7 +1354,7 @@ export class MultiFieldBM25 {
     async vacuum(): Promise<void> {
         if (!this.mini) return;
         await this.mini.vacuum();
-        this.termUpperBounds.clear();   // postings compacted → recompute UBs
+        this.clearBounds();   // postings compacted → recompute UBs
     }
 
     // Drift-detector / compaction surface. size = chunkCount = R (rows incl

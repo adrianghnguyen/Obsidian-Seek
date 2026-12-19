@@ -333,6 +333,10 @@ export interface SearchEntry {
     synonymsV2?: boolean;
     // How many phrase-trigger mates matchPhrases fired for this query.
     phraseMatesFired?: number;
+    // Lexical model used for this search ('bm25f' or legacy per-field 'sum').
+    lexicalModel?: 'bm25f' | 'sum';
+    // BM25F knobs active for this search (written only when lexicalModel === 'bm25f').
+    bm25fKnobs?: { title: number; aliases: number; properties: number; body: number; k1: number };
     // Whether frontmatter properties were indexed as a BM25 field this search.
     // Optional so logs predating the lever (2026-06-11) still parse; absent ⇒ false.
     searchableProperties?: boolean;

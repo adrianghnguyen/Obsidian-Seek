@@ -57,6 +57,7 @@ import {
     FUZZY_BY_LENGTH,
     BM25_COVERAGE_POW,
 } from './bm25';
+import { bm25fParamsFrom, type Bm25fKnobs } from './bm25f';
 import { resolveBm25FieldBoosts } from './bm25-boosts';
 import { matchPhrases, SYNONYM_WEIGHT } from './synonyms';
 import { rank, cosineScores, DEFAULT_RANKING_CONFIG } from './ranker';
@@ -108,6 +109,8 @@ export interface RecencyOverride {
 
 export interface ExperimentOverride {
     synonymsV2?: boolean;
+    bm25f?: boolean;
+    bm25fKnobs?: Partial<Bm25fKnobs>;
 }
 
 export interface SearchQueryOptions {
@@ -493,8 +496,10 @@ export class SearchQuery {
         throwIfAborted();
         let lexPainted = false;
         if (lex) {
+            const bfParams = this.settings.bm25f ? bm25fParamsFrom({}) : undefined;
             const { scores: bm25Scores, coverage: bm25Coverage, bound: bm25Bound, matchedTermMask: bm25Masks, totalTerms: bm25TotalTerms } = lex.bm25.getScoresWithCoverage(cleanedQuery, {
                 boosts: this.bm25FieldBoosts(),
+                ...(bfParams && { bm25f: bfParams }),
                 fuzzy: this.settings.fuzzyEnabled ? FUZZY_BY_LENGTH : false,
                 prefix: this.settings.prefixLastToken ? PREFIX_LAST_TOKEN : false,
             });
@@ -1084,6 +1089,8 @@ export class SearchQuery {
         }
         const synEnabled = this.settings.synonymExpansion;
         const synV2 = expOverride?.synonymsV2 ?? this.settings.synonymsV2;
+        const useBm25f = expOverride?.bm25f ?? this.settings.bm25f;
+        const bfParams = useBm25f ? bm25fParamsFrom({ ...expOverride?.bm25fKnobs }) : undefined;
         const phraseCache = synV2 ? (this.cacheManager.ensurePhraseCache?.() ?? null) : null;
         const phraseMates = phraseCache ? matchPhrases(cleanedQuery, phraseCache) : [];
         const synMatesMap = synEnabled && this.cacheManager.synonymCache ? this.cacheManager.synonymCache.mates : null;
@@ -1095,6 +1102,7 @@ export class SearchQuery {
             totalTerms: bm25TotalTerms,
         } = this.cacheManager.bm25Cache!.getScoresWithCoverage(cleanedQuery, {
             boosts: this.bm25FieldBoosts(),
+            ...(bfParams && { bm25f: bfParams }),
             fuzzy: this.settings.fuzzyEnabled ? FUZZY_BY_LENGTH : false,
             prefix: this.settings.prefixLastToken ? PREFIX_LAST_TOKEN : false,
             ...(((synMatesMap && synMatesMap.size > 0) || phraseMates.length > 0) && {
@@ -1360,6 +1368,16 @@ export class SearchQuery {
             prefixLastToken: this.settings.prefixLastToken,
             synonymExpansion: synEnabled,
             ...(synV2 && { synonymsV2: true, phraseMatesFired: phraseMates.length }),
+            lexicalModel: useBm25f ? 'bm25f' : 'sum',
+            ...(bfParams && {
+                bm25fKnobs: {
+                    title: bfParams.weights.title,
+                    aliases: bfParams.weights.aliases,
+                    properties: bfParams.weights.properties,
+                    body: bfParams.weights.content,
+                    k1: bfParams.k1,
+                },
+            }),
             searchableProperties: this.settings.searchableProperties,
             headingsField: this.settings.headingsField,
             nameMatchMs: parseFloat(nameMatchMs.toFixed(2)),

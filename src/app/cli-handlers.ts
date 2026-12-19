@@ -27,6 +27,7 @@ import type { App } from 'obsidian';
 import { TFile } from 'obsidian';
 import type { SeekSettings, ScoredChunk, SearchEntry } from '../types/types';
 import type { SearchOrchestrator, RecencyOverride, ExperimentOverride } from '../search/search';
+import type { Bm25fKnobs } from '../search/bm25f';
 import { parsePaneType, type OpenTarget } from './open-target';
 import {
     buildNoteLink,
@@ -104,6 +105,12 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
             recencyWeight: { value: '<ε>', description: 'Override recency weight ε for THIS query only (additive; default 0.02). Not persisted — for scrobbling recency configs.', required: false },
             recencyHalflife: { value: '<days>', description: 'Override recency half-life in days for THIS query only (default 180). Not persisted.', required: false },
             synv2: { value: 'true|false', description: 'Override synonyms v2 (phrase-trigger expansion) for THIS query only. Not persisted.', required: false },
+            bm25f: { value: 'true|false', description: 'Override the lexical model for THIS query only: true = BM25F, false = legacy per-field-sum BM25. Not persisted.', required: false },
+            title: { value: '<w>', description: 'BM25F title weight for THIS query only (0–20; default 10). Not persisted.', required: false },
+            aliases: { value: '<w>', description: 'BM25F aliases weight for THIS query only (0–12; default 6). Not persisted.', required: false },
+            props: { value: '<w>', description: 'BM25F properties weight for THIS query only (0–10; default 4). Not persisted.', required: false },
+            body: { value: '<w>', description: 'BM25F body (content; tags + headings follow) weight for THIS query only (0–4; default 1). Not persisted.', required: false },
+            k1: { value: '<k1>', description: 'BM25F k1 saturation for THIS query only (0.5–10; default 5). Not persisted.', required: false },
         },
         async (args: Record<string, string | boolean | undefined>): Promise<string> => {
             const query = typeof args.query === 'string' ? args.query : '';
@@ -132,10 +139,28 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
                           ...(Number.isFinite(ovHl) && ovHl > 0 ? { halfLifeDays: ovHl } : {}),
                       }
                     : undefined;
+            const flag = (v: unknown): boolean | undefined =>
+                v === 'true' || v === true ? true : v === 'false' || v === false ? false : undefined;
+            const synv2 = flag(args.synv2);
+            const num = (v: unknown): number | undefined => {
+                const x = typeof v === 'string' ? parseFloat(v) : NaN;
+                return Number.isFinite(x) ? x : undefined;
+            };
+            const knobs: Partial<Bm25fKnobs> = {};
+            for (const [arg, key] of [['title', 'title'], ['aliases', 'aliases'], ['props', 'properties'], ['body', 'body'], ['k1', 'k1']] as const) {
+                const x = num(args[arg]);
+                if (x !== undefined) knobs[key] = x;
+            }
+            const hasKnobs = Object.keys(knobs).length > 0;
+            const bm25f = flag(args.bm25f) ?? (hasKnobs ? true : undefined);
             const expOverride: ExperimentOverride | undefined =
-                args.synv2 === 'true' || args.synv2 === true ? { synonymsV2: true }
-                : args.synv2 === 'false' || args.synv2 === false ? { synonymsV2: false }
-                : undefined;
+                synv2 !== undefined || bm25f !== undefined
+                    ? {
+                          ...(synv2 !== undefined ? { synonymsV2: synv2 } : {}),
+                          ...(bm25f !== undefined ? { bm25f } : {}),
+                          ...(hasKnobs ? { bm25fKnobs: knobs } : {}),
+                      }
+                    : undefined;
 
             try {
                 const run = warming
