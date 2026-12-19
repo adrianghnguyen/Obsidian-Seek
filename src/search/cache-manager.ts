@@ -38,7 +38,9 @@
 import type { App } from 'obsidian';
 import type { ChunkMeta, SeekSettings } from '../types/types';
 import { MultiFieldBM25 } from './bm25';
-import { buildSynonymMap, type SynonymMap } from './synonyms';
+import { buildSynonymMap, buildPhraseMap, type SynonymMap, type PhraseSynonymMap } from './synonyms';
+import { aggregateLinkPairs, mineLinkPairsByPath, mineLinkPairsForPaths, type LinkPairCount } from './link-dict';
+import { shouldIndexPath } from './path-filter';
 import { TaskContextTracker } from '../app/task-context';
 import { IndexStore } from '../index/index-store';
 import { LocalEmbedder } from '../embedding/embedder';
@@ -130,6 +132,9 @@ export class CacheManager {
 
     // Alias-dictionary synonym map
     synonymCache: SynonymMap | null = null;
+    // v2 Stage-1 T2 dictionaries (piped-wikilink phrase triggers)
+    phraseCache: PhraseSynonymMap | null = null;
+    linkPairCache: Map<string, LinkPairCount[]> | null = null;
 
     // Throttled embed-free re-persist of the resident BM25 blob.
     private lastBm25PersistMs = Number.NEGATIVE_INFINITY;
@@ -395,6 +400,7 @@ export class CacheManager {
         this.bm25CacheProps = this.settings.searchableProperties;
         this.bm25CacheHeadings = this.settings.headingsField || this.settings.boostedBm25;
         this.synonymCache = null;
+        this.phraseCache = null;
     }
 
     async ensureBm25(orderedChunks: ChunkMeta[], fromWarm = false): Promise<boolean> {
@@ -423,6 +429,39 @@ export class CacheManager {
             this.synonymCache = buildSynonymMap(orderedChunks, t => this.bm25Cache!.termDocFraction(t));
         }
         return hit;
+    }
+
+    ensurePhraseCache(): PhraseSynonymMap | null {
+        if (!this.bm25Cache) return null;
+        if (!this.linkPairCache) {
+            this.linkPairCache = mineLinkPairsByPath(this.app, p => shouldIndexPath(this.app, this.settings, p));
+        }
+        if (!this.phraseCache) {
+            this.phraseCache = buildPhraseMap(
+                aggregateLinkPairs(this.linkPairCache.values()),
+                t => this.bm25Cache!.termDocFraction(t),
+                this.synonymCache ?? undefined,
+            );
+        }
+        return this.phraseCache;
+    }
+
+    patchLinkPairs(touchedPaths: Iterable<string>): void {
+        if (!this.linkPairCache) return;
+        const include = (p: string) => shouldIndexPath(this.app, this.settings, p);
+        const remined = mineLinkPairsForPaths(this.app, include, touchedPaths);
+        for (const p of touchedPaths) {
+            const next = remined.get(p);
+            if (next) this.linkPairCache.set(p, next);
+            else this.linkPairCache.delete(p);
+        }
+        if (this.bm25Cache && (this.settings.synonymsV2 || this.phraseCache)) {
+            this.phraseCache = buildPhraseMap(
+                aggregateLinkPairs(this.linkPairCache.values()),
+                t => this.bm25Cache!.termDocFraction(t),
+                this.synonymCache ?? undefined,
+            );
+        }
     }
 
     async tryLoadPersistedBm25(orderedChunks: ChunkMeta[]): Promise<void> {
@@ -551,6 +590,7 @@ export class CacheManager {
                 this.bm25CacheGeneration = -1;
                 this.bm25CacheChunkCount = -1;
                 this.synonymCache = null;
+                this.phraseCache = null;
                 this.forensics?.beat('persist-cache-restore', {
                     frameRestored: true, bm25Restored: false, reason: 'incoherent',
                     chunkCount: orderedChunks.length,
@@ -622,6 +662,8 @@ export class CacheManager {
         this.bm25CacheGeneration = -1;
         this.bm25CacheChunkCount = -1;
         this.synonymCache = null;
+        this.phraseCache = null;
+        this.linkPairCache = null;
         this.binaryIndex = null;
         this.frameCache = null;
         this.coord.bumpGeneration();

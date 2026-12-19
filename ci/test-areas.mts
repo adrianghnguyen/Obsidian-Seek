@@ -109,6 +109,7 @@ export const CI_TEST_AREAS = {
         'src/search/dense-stats.test.ts',
         'src/search/display-chunk.test.ts',
         'src/search/fusion.test.ts',
+        'src/search/link-dict.test.ts',
         'src/search/pipeline-stage.test.ts',
         'src/search/query-parser.test.ts',
         'src/search/ranker.test.ts',

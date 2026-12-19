@@ -204,7 +204,11 @@ export interface SearchOverrides {
     // trigger term in the query also queries its mates at `weight` — see the
     // synonym block in getScoresWithCoverage for the mechanics and the
     // semantic deltas vs the eval harness.
-    synonyms?: { map: Map<string, string[]>; weight: number };
+    synonyms?: {
+        map: Map<string, string[]>;
+        weight: number;
+        phraseMates?: Array<{ mate: string; sources: string[] }>;
+    };
 }
 
 
@@ -777,22 +781,31 @@ export class MultiFieldBM25 {
         const allStopword = isAllStopwordQuery(query);
         const synMap = opts?.synonyms?.map;
         const synWeight = opts?.synonyms?.weight ?? 1;
-        let mateToSource: Map<string, string> | undefined;
+        const phraseMates = opts?.synonyms?.phraseMates;
+        let mateToSource: Map<string, string[]> | undefined;
         let synProcessTerm: ((term: string) => string | string[] | null) | undefined;
-        if (synMap && synMap.size > 0) {
+        if ((synMap && synMap.size > 0) || (phraseMates && phraseMates.length > 0)) {
             const original = distinctQueryTerms(query);
             const baseProcess = allStopword ? keepStopwordsProcessTerm : processTerm;
-            const m2s = new Map<string, string>();
+            const m2s = new Map<string, string[]>();
+            const pending = [...(phraseMates ?? [])];
             synProcessTerm = (raw: string) => {
                 const t = baseProcess(raw);
                 if (t === null) return null;
-                const mates = synMap.get(t);
-                if (!mates) return t;
                 const out: string[] = [];
-                for (const mate of mates) {
-                    if (original.has(mate) || m2s.has(mate)) continue;
-                    m2s.set(mate, t);
-                    out.push(mate);
+                while (pending.length > 0) {
+                    const p = pending.shift()!;
+                    if (original.has(p.mate) || m2s.has(p.mate)) continue;
+                    m2s.set(p.mate, p.sources);
+                    out.push(p.mate);
+                }
+                const mates = synMap?.get(t);
+                if (mates) {
+                    for (const mate of mates) {
+                        if (original.has(mate) || m2s.has(mate)) continue;
+                        m2s.set(mate, [t]);
+                        out.push(mate);
+                    }
                 }
                 if (out.length === 0) return t;
                 out.push(t);    // mates FIRST, source term LAST
@@ -857,18 +870,20 @@ export class MultiFieldBM25 {
             scores[idx] = r.score / nativeQ;
             let mask = 0;
             if (m2s) {
-                // Synonym mates map back to their source term so a matched mate
+                // Synonym mates map back to their source term(s) so a matched mate
                 // fills its source's coverage slot, not a fresh one (review fix #1).
                 const srcs = new Set<string>();
                 for (const qt of r.queryTerms) {
-                    const src = m2s.get(qt) ?? qt;
-                    srcs.add(src);
-                    let bit = termBit.get(src);
-                    if (bit === undefined && nextBit < 31) {
-                        bit = 1 << nextBit++;
-                        termBit.set(src, bit);
+                    const srcList = m2s.get(qt) ?? [qt];
+                    for (const src of srcList) {
+                        srcs.add(src);
+                        let bit = termBit.get(src);
+                        if (bit === undefined && nextBit < 31) {
+                            bit = 1 << nextBit++;
+                            termBit.set(src, bit);
+                        }
+                        if (bit !== undefined) mask |= bit;
                     }
-                    if (bit !== undefined) mask |= bit;
                 }
                 coverage[idx] = totalTerms > 1 ? Math.min(1, srcs.size / totalTerms) : 1;
             } else {

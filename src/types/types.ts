@@ -384,6 +384,9 @@ export interface SeekSettings {
     // posture: dictionary tokens run through the English analyzer. Dictionary
     // rebuilds with the BM25 cache (per dataGeneration); no reindex.
     synonymExpansion: boolean;
+    // Hidden (no settings-tab control), same posture as synonymExpansion.
+    // Stage-1 phrase-trigger expansion from piped-link displays.
+    synonymsV2: boolean;
 
     // Searchable properties — index frontmatter property VALUES as a 6th BM25
     // field (boost 2.0, bm25.ts) so plain query words match structured
@@ -699,6 +702,7 @@ export const DEFAULT_SETTINGS: SeekSettings = {
     fuzzyEnabled: true,        // typo tolerance ON by default (edit dist scales by term length, ≤3 exact; see bm25.ts FUZZY_BY_LENGTH); +3–4/40 gold@1 on typo'd entity queries, ns cost on clean
     prefixLastToken: true,     // last-token prefix expansion ON by default; +0.0064 personal nDCG, stress sets clean; see field comment
     synonymExpansion: true,    // ON (hidden) per the 2026-06-19 ratification; alias-dictionary query expansion (Lr↔Lightroom); BM25-dict refit, no reindex — see field comment
+    synonymsV2: false,         // OFF: Stage-1 phrase-trigger expansion from piped-link displays; new key, Object.assign backfills
     searchableProperties: true, // frontmatter values as a BM25 field; ON as of 2026-06-25 — My-Vault channel eval measured +0.05 nDCG@10 (place-note recall: austin 22→3, zurich 33→7; combo_eval). Migrated on via rev 7; see field comment
     headingsField: true,       // ON (hidden) per the 2026-06-19 ratification; heading path as a BM25 field; BM25 refit, no reindex — see field comment
     boostedBm25: false,        // "Boosted BM25" preset (aliases 9 / tags 2 / headings 4); OFF — superseded by bm25FieldBoostOverrides when set; see field comment

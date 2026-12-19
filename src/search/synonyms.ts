@@ -30,8 +30,9 @@
 // feature is untested on non-English vaults by construction.
 
 import type { ChunkMeta } from '../index/chunker';
+import type { LinkPairCount } from './link-dict';
 import { extractNoteName, processQueryTerm } from './bm25';
-import { seekTokenize } from './tokenize';
+import { seekTokenize, hasCjk } from './tokenize';
 
 // Mate score discount, mirroring the harness arm (w=0.8 swept best on the
 // personal eval; cf. MiniSearch's own fuzzy weight 0.45 / prefix 0.375).
@@ -45,13 +46,14 @@ export const SYNONYM_WEIGHT = 0.8;
 // than this fraction of chunks is dropped at build time. 5% is deliberately
 // loose — real alias tokens (names, acronyms, products) are rare terms; only
 // genuine junk ("index", "notes") gets near it.
-export const SYNONYM_DF_CEILING = 0.05;
+export const SYNONYM_DF_CEILING = 0.10;
 
 export interface SynonymStats {
     classes: number;
     triggers: number;
     droppedAmbiguous: number;   // tokens removed as triggers by the strict guard
     droppedDf: number;          // tokens removed (trigger or mate side) by the df ceiling
+    droppedVersionPair: number; // trigger->mate directions refused as versions
 }
 
 export interface SynonymMap {
@@ -119,6 +121,11 @@ export function buildClasses(chunks: ChunkMeta[]): Set<string>[] {
     return classes;
 }
 
+function isVersionPair(a: string, b: string): boolean {
+    const [lo, hi] = a.length <= b.length ? [a, b] : [b, a];
+    return hi.length > lo.length && hi.startsWith(lo) && /^\d+$/.test(hi.slice(lo.length));
+}
+
 // dfFraction(term) -> fraction of chunks containing the term in any field
 // (bm25.ts termDocFraction). Optional so the builder is testable standalone;
 // absent means the df guard is skipped.
@@ -142,7 +149,7 @@ export function buildSynonymMap(
 
     const stats: SynonymStats = {
         classes: classes.length, triggers: 0,
-        droppedAmbiguous: ambiguous.size, droppedDf: 0,
+        droppedAmbiguous: ambiguous.size, droppedDf: 0, droppedVersionPair: 0,
     };
     // A term can be checked once as a trigger and again as a mate candidate of
     // other triggers — count unique dropped terms, not checks.
@@ -162,6 +169,10 @@ export function buildSynonymMap(
         for (const cls of clss) {
             for (const m of cls) {
                 if (m === t || ambiguous.has(m)) continue;   // symmetric mate guard
+                if (isVersionPair(t, m)) {
+                    stats.droppedVersionPair++;
+                    continue;
+                }
                 if (overDf(m)) continue;                     // df guard, mate side
                 if (!out.includes(m)) out.push(m);
             }
@@ -173,4 +184,158 @@ export function buildSynonymMap(
     }
     stats.droppedDf = droppedDfTerms.size;
     return { mates, stats };
+}
+
+// ── Synonyms v2 Stage 1: T2 phrase-trigger → single-token mate ──────────────
+
+export const PHRASE_MAX_TOKENS = 4;
+export const T2_MIN_COUNT = 2;
+
+export interface PhraseEntry {
+    tokens: string[];
+    mate: string;
+}
+
+export interface PhraseStats {
+    phrases: number;
+    droppedBelowCount: number;
+    droppedNotName: number;
+    droppedGeneric: number;
+    droppedDf: number;
+    droppedTargetCollision: number;
+    droppedPhraseAmbiguous: number;
+}
+
+export interface PhraseSynonymMap {
+    byHead: Map<string, PhraseEntry[]>;
+    stats: PhraseStats;
+}
+
+export function isNameShaped(display: string): boolean {
+    const d = display.trim();
+    if (/^\d+$/.test(d)) return false;
+    if (/^[A-Z][A-Z0-9]{1,5}$/.test(d)) return true;
+    if (d.length <= 6 && /^[A-Za-z0-9]+$/.test(d)
+        && (d.match(/\p{Lu}/gu)?.length ?? 0) >= 2) return true;
+    if (/^[A-Z][a-z0-9]+$/.test(d)) return true;
+    return false;
+}
+
+export function phraseKey(text: string): string[] | null {
+    const raw = seekTokenize(text, { derived: false });
+    if (raw.length < 2 || raw.length > PHRASE_MAX_TOKENS) return null;
+    const tokens: string[] = [];
+    for (const r of raw) {
+        if (hasCjk(r)) return null;
+        const t = processQueryTerm(r);
+        if (t === null || t.length === 0) return null;
+        tokens.push(t);
+    }
+    return tokens;
+}
+
+export function buildPhraseMap(
+    pairs: LinkPairCount[],
+    dfFraction?: (term: string) => number,
+    t1?: SynonymMap,
+): PhraseSynonymMap {
+    const stats: PhraseStats = {
+        phrases: 0, droppedBelowCount: 0, droppedNotName: 0, droppedGeneric: 0,
+        droppedDf: 0, droppedTargetCollision: 0, droppedPhraseAmbiguous: 0,
+    };
+    const overDf = (t: string): boolean => dfFraction !== undefined && dfFraction(t) > SYNONYM_DF_CEILING;
+
+    const mateTargets = new Map<string, Set<string>>();
+    for (const p of pairs) {
+        const mate = singleToken(p.display);
+        if (mate === null) continue;
+        let t = mateTargets.get(mate);
+        if (!t) mateTargets.set(mate, t = new Set());
+        t.add(p.target.toLowerCase());
+    }
+    const collided = new Set<string>();
+    for (const [m, targets] of mateTargets) {
+        if (targets.size > 1) collided.add(m);
+    }
+    stats.droppedTargetCollision = collided.size;
+
+    const droppedDfTerms = new Set<string>();
+    const survivors: Array<{ tokens: string[]; mate: string; target: string }> = [];
+    for (const p of pairs) {
+        const mate = singleToken(p.display);
+        const tokens = phraseKey(p.target);
+        const t1Confirmed = mate !== null && tokens !== null
+            && (t1?.mates.get(mate)?.some(m => tokens.includes(m)) ?? false);
+        if (p.count < T2_MIN_COUNT && !t1Confirmed) { stats.droppedBelowCount++; continue; }
+
+        if (mate === null || hasCjk(mate) || !isNameShaped(p.display)) { stats.droppedNotName++; continue; }
+        if (collided.has(mate)) continue;
+        if (tokens === null) { stats.droppedNotName++; continue; }
+
+        if (dfFraction && tokens.length === 2 && tokens.every(t => overDf(t))) { stats.droppedGeneric++; continue; }
+        if (overDf(mate)) { droppedDfTerms.add(mate); continue; }
+        survivors.push({ tokens, mate, target: p.target.toLowerCase() });
+    }
+    stats.droppedDf = droppedDfTerms.size;
+
+    const byPhrase = new Map<string, Array<{ tokens: string[]; mate: string; target: string }>>();
+    for (const s of survivors) {
+        const key = s.tokens.join(' ');
+        let g = byPhrase.get(key);
+        if (!g) byPhrase.set(key, g = []);
+        g.push(s);
+    }
+    const byHead = new Map<string, PhraseEntry[]>();
+    for (const group of byPhrase.values()) {
+        const targets = new Set(group.map(g => g.target));
+        const mates = [...new Set(group.map(g => g.mate))];
+        if (targets.size > 1 && mates.length > 1) { stats.droppedPhraseAmbiguous++; continue; }
+        for (const mate of mates) {
+            const head = group[0].tokens[0];
+            let list = byHead.get(head);
+            if (!list) byHead.set(head, list = []);
+            list.push({ tokens: group[0].tokens, mate });
+            stats.phrases++;
+        }
+    }
+    return { byHead, stats };
+}
+
+export function matchPhrases(
+    query: string,
+    pm: PhraseSynonymMap,
+): Array<{ mate: string; sources: string[] }> {
+    if (pm.byHead.size === 0) return [];
+    const toks = seekTokenize(query, { derived: false }).map(r => processQueryTerm(r));
+    const out: Array<{ mate: string; sources: string[] }> = [];
+    const seenMates = new Set<string>();
+    let i = 0;
+    while (i < toks.length) {
+        const head = toks[i];
+        if (head === null) { i++; continue; }
+        let matchedLen = 0;
+        const entries = pm.byHead.get(head);
+        if (entries) {
+            for (let k = Math.min(PHRASE_MAX_TOKENS, toks.length - i); k >= 2 && matchedLen === 0; k--) {
+                const window: string[] = [];
+                for (let j = i; j < i + k; j++) {
+                    const t = toks[j];
+                    if (t === null) break;
+                    window.push(t);
+                }
+                if (window.length !== k) continue;
+                for (const e of entries) {
+                    if (e.tokens.length !== k) continue;
+                    if (!e.tokens.every((t, j) => t === window[j])) continue;
+                    if (!seenMates.has(e.mate)) {
+                        seenMates.add(e.mate);
+                        out.push({ mate: e.mate, sources: [...e.tokens] });
+                    }
+                    matchedLen = k;
+                }
+            }
+        }
+        i += matchedLen > 0 ? matchedLen : 1;
+    }
+    return out;
 }

@@ -1,5 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { buildClasses, buildSynonymMap, chunkDeclaresAlias, SYNONYM_DF_CEILING } from './synonyms';
+import {
+    buildClasses,
+    buildSynonymMap,
+    buildPhraseMap,
+    matchPhrases,
+    isNameShaped,
+    phraseKey,
+    chunkDeclaresAlias,
+    SYNONYM_DF_CEILING,
+    SYNONYM_WEIGHT,
+    T2_MIN_COUNT,
+} from './synonyms';
+import { MultiFieldBM25 } from './bm25';
 import type { Chunk } from '../types/types';
 
 function makeChunk(id: string, title: string, content: string, aliases: string[] = []): Chunk {
@@ -133,5 +145,73 @@ describe('buildSynonymMap', () => {
         const df = (t: string) => (common.has(t) ? SYNONYM_DF_CEILING + 0.01 : 0.001);
         const { stats } = buildSynonymMap(chunks, df);
         expect(stats.droppedDf).toBe(1);
+    });
+
+    it('version-pair guard refuses numeric-suffix version mates (ckg / ckg4)', () => {
+        const chunks = [makeChunk('a', 'CKG', 'body', ['ckg', 'ckg4'])];
+        const { mates, stats } = buildSynonymMap(chunks);
+        expect(mates.get('ckg')).toBeUndefined();
+        expect(mates.get('ckg4')).toBeUndefined();
+        expect(stats.droppedVersionPair).toBeGreaterThan(0);
+    });
+});
+
+describe('Synonyms v2 — isNameShaped & phraseKey', () => {
+    it('accepts acronyms, mixed-case acronyms, and Title-Cased single words; rejects prose/digits', () => {
+        expect(isNameShaped('QU')).toBe(true);
+        expect(isNameShaped('PsW')).toBe(true);
+        expect(isNameShaped('Lightroom')).toBe(true);
+        expect(isNameShaped('eames')).toBe(false);
+        expect(isNameShaped('200')).toBe(false);
+        expect(isNameShaped('two words')).toBe(false);
+    });
+
+    it('phraseKey accepts 2..4 canonical tokens and rejects stopwords/CJK/singletons', () => {
+        expect(phraseKey('Query Understanding')).toEqual(['query', 'understanding']);
+        expect(phraseKey('The Query')).toBeNull();
+        expect(phraseKey('Single')).toBeNull();
+        expect(phraseKey('one two three four five')).toBeNull();
+    });
+});
+
+describe('Synonyms v2 — buildPhraseMap & matchPhrases', () => {
+    it('requires T2_MIN_COUNT unless T1-confirmed, filters noise/collisions, and matches longest phrase', () => {
+        const t1 = buildSynonymMap([makeChunk('lc', 'Lightroom Classic', 'body', ['LrC', 'Lightroom'])]);
+        const pm = buildPhraseMap([
+            { target: 'Query Understanding', display: 'QU', count: T2_MIN_COUNT },
+            { target: 'Single Occurrence', display: 'SO', count: 1 },
+            { target: 'Lightroom Classic', display: 'LrC', count: 1 }, // T1-confirmed!
+            { target: 'Acrobat Reader', display: 'DC', count: 5 },
+            { target: 'DC Home', display: 'DC', count: 5 },        // DC collides across targets
+            { target: 'Meeting Notes', display: 'MN', count: 5 },  // 2-token all-generic dropped by df
+        ], t => (t === 'meeting' || t === 'note' ? SYNONYM_DF_CEILING + 0.02 : 0.001), t1);
+
+        expect(matchPhrases('query understanding roadmap', pm)).toEqual([
+            { mate: 'qu', sources: ['query', 'understanding'] },
+        ]);
+        expect(matchPhrases('single occurrence', pm)).toEqual([]);
+        expect(matchPhrases('lightroom classic export', pm)).toEqual([
+            { mate: 'lrc', sources: ['lightroom', 'classic'] },
+        ]);
+        expect(matchPhrases('acrobat reader', pm)).toEqual([]);
+        expect(matchPhrases('meeting notes', pm)).toEqual([]);
+    });
+
+    it('injects phraseMates into MultiFieldBM25 without breaking coverage or matchedTermMask', () => {
+        const chunks = [
+            makeChunk('doc-qu', 'QU Architecture', 'QU pipeline notes'),
+            makeChunk('doc-other', 'Query Guide', 'Query guide only'),
+        ];
+        const bm25 = new MultiFieldBM25();
+        bm25.fit(chunks, new Map(chunks.map(c => [c.chunk_id, c.content])));
+
+        const pm = buildPhraseMap([{ target: 'Query Understanding', display: 'QU', count: 3 }]);
+        const phraseMates = matchPhrases('query understanding', pm);
+        const res = bm25.getScoresWithCoverage('query understanding', {
+            synonyms: { map: new Map(), weight: SYNONYM_WEIGHT, phraseMates },
+        });
+        expect(res.scores[0]).toBeGreaterThan(0);
+        expect(res.coverage[0]).toBe(1); // mate credits both 'query' and 'understand'
+        expect(res.matchedTermMask[0]).toBeGreaterThan(0);
     });
 });

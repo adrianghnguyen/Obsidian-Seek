@@ -329,6 +329,10 @@ export interface SearchEntry {
     // Whether alias-dictionary synonym expansion was applied this search.
     // Optional so logs predating the lever still parse; absent ⇒ false.
     synonymExpansion?: boolean;
+    // Whether the synonyms-v2 valve (phrase-trigger expansion) was on this search.
+    synonymsV2?: boolean;
+    // How many phrase-trigger mates matchPhrases fired for this query.
+    phraseMatesFired?: number;
     // Whether frontmatter properties were indexed as a BM25 field this search.
     // Optional so logs predating the lever (2026-06-11) still parse; absent ⇒ false.
     searchableProperties?: boolean;

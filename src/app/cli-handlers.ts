@@ -26,7 +26,7 @@
 import type { App } from 'obsidian';
 import { TFile } from 'obsidian';
 import type { SeekSettings, ScoredChunk, SearchEntry } from '../types/types';
-import type { SearchOrchestrator, RecencyOverride } from '../search/search';
+import type { SearchOrchestrator, RecencyOverride, ExperimentOverride } from '../search/search';
 import { parsePaneType, type OpenTarget } from './open-target';
 import {
     buildNoteLink,
@@ -103,6 +103,7 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
             format: { value: 'text|json', description: 'Output format (default: text — readable list; json for programmatic use)', required: false },
             recencyWeight: { value: '<ε>', description: 'Override recency weight ε for THIS query only (additive; default 0.02). Not persisted — for scrobbling recency configs.', required: false },
             recencyHalflife: { value: '<days>', description: 'Override recency half-life in days for THIS query only (default 180). Not persisted.', required: false },
+            synv2: { value: 'true|false', description: 'Override synonyms v2 (phrase-trigger expansion) for THIS query only. Not persisted.', required: false },
         },
         async (args: Record<string, string | boolean | undefined>): Promise<string> => {
             const query = typeof args.query === 'string' ? args.query : '';
@@ -131,6 +132,10 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
                           ...(Number.isFinite(ovHl) && ovHl > 0 ? { halfLifeDays: ovHl } : {}),
                       }
                     : undefined;
+            const expOverride: ExperimentOverride | undefined =
+                args.synv2 === 'true' || args.synv2 === true ? { synonymsV2: true }
+                : args.synv2 === 'false' || args.synv2 === false ? { synonymsV2: false }
+                : undefined;
 
             try {
                 const run = warming
@@ -142,7 +147,7 @@ export function registerSeekCliHandlers(host: SeekCliHost): void {
                         return host.withQueryInFlight(async () => {
                             await host.ensureModelLoaded();
                             await ensureCliCachesWarm(orchestrator);
-                            return orchestrator.search(query, topK, recencyOverride);
+                            return orchestrator.search(query, topK, recencyOverride, undefined, undefined, expOverride);
                         });
                     };
 

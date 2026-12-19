@@ -78,7 +78,7 @@ import { recordEmbedPipelineTelemetry, resolveEmbedInFlightMax } from '../index/
 import { beginLongTaskPass } from '../app/observers';
 import { isMobilePlatform, residentInt8Enabled } from '../embedding/platform';
 import { CacheManager } from './cache-manager';
-import { SearchQuery, type RecencyOverride, dedupByPath, topKByScore } from './search-query';
+import { SearchQuery, type RecencyOverride, type ExperimentOverride, dedupByPath, topKByScore } from './search-query';
 import { SidecarCoordinator, type SidecarFleetSnapshot } from '../sidecar/sidecar-coordinator';
 import { WorkflowCoordinator } from '../app/workflow-coordinator';
 import {
@@ -2640,6 +2640,11 @@ export class SearchOrchestrator {
                 : frame.orderedChunks.filter((_, i) => frame.validRows[i]);
             this.synonymCache = buildSynonymMap(liveChunks, t => bm.termDocFraction(t));
         }
+        const touchedLinkPaths = new Set<string>();
+        for (const r of removals) if (r.meta.note_path) touchedLinkPaths.add(r.meta.note_path);
+        for (const a of fresh) if (a.chunk.note_path) touchedLinkPaths.add(a.chunk.note_path);
+        for (const m of metaPatches) if (m.meta.note_path) touchedLinkPaths.add(m.meta.note_path);
+        if (touchedLinkPaths.size > 0) this.cacheManager.patchLinkPairs(touchedLinkPaths);
         // persistBm25 is no longer skipped here (2026-06-20): the caller re-persists
         // this patched index after the mutex via maybePersistResidentBm25 (throttled,
         // embed-free). The old skip assumed a cold stamp would reject the drifted
@@ -3013,11 +3018,13 @@ export class SearchOrchestrator {
         recencyOverride?: RecencyOverride,
         onPartial?: (partial: SearchPartial) => void | Promise<void>,
         signal?: AbortSignal,
+        expOverride?: ExperimentOverride,
     ): Promise<{ results: ScoredChunk[]; entry: SearchEntry }> {
         return this.workflowCoordinator.executeSearch(query, topK, {
             recencyOverride,
             onPartial,
             signal,
+            expOverride,
         });
     }
 
@@ -3225,6 +3232,7 @@ export {
 export {
     SearchQuery,
     type RecencyOverride,
+    type ExperimentOverride,
     dedupByPath,
     topKByScore,
 } from './search-query';

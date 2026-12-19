@@ -58,7 +58,7 @@ import {
     BM25_COVERAGE_POW,
 } from './bm25';
 import { resolveBm25FieldBoosts } from './bm25-boosts';
-import { SYNONYM_WEIGHT } from './synonyms';
+import { matchPhrases, SYNONYM_WEIGHT } from './synonyms';
 import { rank, cosineScores, DEFAULT_RANKING_CONFIG } from './ranker';
 import { browseOrder, recencyDate } from './fusion';
 import { collectNameHits, shouldEarlyPaint } from '../render/name-match';
@@ -106,10 +106,15 @@ export interface RecencyOverride {
     halfLifeDays?: number;
 }
 
+export interface ExperimentOverride {
+    synonymsV2?: boolean;
+}
+
 export interface SearchQueryOptions {
     recencyOverride?: RecencyOverride;
     onPartial?: (partial: SearchPartial) => void | Promise<void>;
     signal?: AbortSignal;
+    expOverride?: ExperimentOverride;
     [key: string]: unknown;
 }
 
@@ -824,6 +829,7 @@ export class SearchQuery {
         recencyOverride?: RecencyOverride,
         onPartial?: (partial: SearchPartial) => void | Promise<void>,
         signal?: AbortSignal,
+        expOverride?: ExperimentOverride,
     ): Promise<{ results: ScoredChunk[]; entry: SearchEntry }> {
         const throwIfAborted = (): void => {
             if (signal?.aborted) {
@@ -1077,6 +1083,10 @@ export class SearchQuery {
             return { results: [], entry };
         }
         const synEnabled = this.settings.synonymExpansion;
+        const synV2 = expOverride?.synonymsV2 ?? this.settings.synonymsV2;
+        const phraseCache = synV2 ? (this.cacheManager.ensurePhraseCache?.() ?? null) : null;
+        const phraseMates = phraseCache ? matchPhrases(cleanedQuery, phraseCache) : [];
+        const synMatesMap = synEnabled && this.cacheManager.synonymCache ? this.cacheManager.synonymCache.mates : null;
         const {
             scores: bm25Scores,
             coverage: bm25Coverage,
@@ -1087,8 +1097,12 @@ export class SearchQuery {
             boosts: this.bm25FieldBoosts(),
             fuzzy: this.settings.fuzzyEnabled ? FUZZY_BY_LENGTH : false,
             prefix: this.settings.prefixLastToken ? PREFIX_LAST_TOKEN : false,
-            ...(synEnabled && this.cacheManager.synonymCache && this.cacheManager.synonymCache.mates.size > 0 && {
-                synonyms: { map: this.cacheManager.synonymCache.mates, weight: SYNONYM_WEIGHT },
+            ...(((synMatesMap && synMatesMap.size > 0) || phraseMates.length > 0) && {
+                synonyms: {
+                    map: synMatesMap ?? new Map<string, string[]>(),
+                    weight: SYNONYM_WEIGHT,
+                    ...(phraseMates.length > 0 && { phraseMates }),
+                },
             }),
         });
         const applyCoverage = this.settings.bm25Coverage;
@@ -1345,6 +1359,7 @@ export class SearchQuery {
             ...(displaySwaps.length > 0 && { displaySwaps }),
             prefixLastToken: this.settings.prefixLastToken,
             synonymExpansion: synEnabled,
+            ...(synV2 && { synonymsV2: true, phraseMatesFired: phraseMates.length }),
             searchableProperties: this.settings.searchableProperties,
             headingsField: this.settings.headingsField,
             nameMatchMs: parseFloat(nameMatchMs.toFixed(2)),

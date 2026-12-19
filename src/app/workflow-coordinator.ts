@@ -19,7 +19,7 @@
 
 import type { App } from 'obsidian';
 import type { SeekSettings, ScoredChunk, SearchEntry, SearchPartial } from '../types/types';
-import type { RecencyOverride, SearchQueryOptions } from '../search/search-query';
+import type { RecencyOverride, ExperimentOverride, SearchQueryOptions } from '../search/search-query';
 import type { IndexStore } from '../index/index-store';
 import type { IndexCoordinator } from '../index/index-coordinator';
 import type { LocalEmbedder } from '../embedding/embedder';
@@ -193,6 +193,7 @@ export class WorkflowCoordinator {
             options.recencyOverride,
             options.onPartial,
             options.signal,
+            ...(options.expOverride !== undefined ? [options.expOverride] : []),
         );
     }
 
