@@ -493,7 +493,21 @@ export class SearchOrchestrator {
         // Re-read the live setting: it can toggle off between the pass and this flush.
         if (!this.coord.sidecarOn()) return;
         const fleet = await this.sidecarCoordinator.inspectFleet();
-        if (fleet && !fleet.mayWriteSidecar) return;
+        const allowFlush = !fleet
+            || fleet.mayWriteSidecar
+            || (job.mode === 'full' && fleet.mayFullReindex && !fleet.waitingForProducer);
+        if (!allowFlush) {
+            this.forensics?.beat('sidecar-flush-skipped', {
+                mode: job.mode,
+                role: fleet.role,
+                waitingForProducer: fleet.waitingForProducer,
+                anyPeerPresent: fleet.anyPeerPresent,
+            });
+            console.warn(
+                `Seek: skipped ${job.mode} sidecar flush (role=${fleet.role}, waitingForProducer=${fleet.waitingForProducer}, anyPeerPresent=${fleet.anyPeerPresent})`,
+            );
+            return;
+        }
         try {
             const adapter = this.app.vault.adapter;
             // Create the sidecar dir up front. The F8 ordering writes meta FIRST,

@@ -212,6 +212,17 @@ export function computeIndexProgressIndicator(input: IndexProgressIndicatorInput
         || (input.booting && input.mayFullReindex === false && !input.goodEnough);
 
     if (liveRestore && input.mode !== 'ok' && (input.hydrating || input.mode !== 'catching-up')) {
+        // Parked waiting for matching producer shards — not actively restoring yet.
+        // Avoid fabricating a misleading determinate "0 / N · 0%" progress bar.
+        if (
+            input.waitingForSidecar
+            && !input.hydrating
+            && !input.dropRecovering
+            && (input.inventoryFiles ?? 0) === 0
+            && !input.walk
+        ) {
+            return { phase: 'restoring', units: null };
+        }
         const resolved = resolveSidecarHydrateProgress({
             walk: input.walk,
             hydrating: input.hydrating,

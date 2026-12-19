@@ -146,6 +146,10 @@ describe('consumer lock gates', () => {
     it('skips sidecar writes while waiting or when a hidden window shares a peer', () => {
         expect(mayWriteSidecar('consumer', false, true, true)).toBe(false);
         expect(mayWriteSidecar('producer', true, true, false)).toBe(false);
+        expect(mayWriteSidecar('producer', true, true, false, 'incremental')).toBe(false);
+        expect(mayWriteSidecar('producer', true, true, false, 'full')).toBe(true);
+        expect(mayWriteSidecar('producer', true, true, true, 'full')).toBe(false);
+        expect(mayWriteSidecar('contributor', true, true, false, 'full')).toBe(false);
         expect(mayWriteSidecar('producer', false, true, false)).toBe(true);
         expect(mayWriteSidecar('consumer', false, true, false)).toBe(true);
     });

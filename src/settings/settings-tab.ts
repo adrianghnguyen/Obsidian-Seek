@@ -85,6 +85,7 @@ import {
     OWN_FILES_PATH,
 } from '../index/folder-coverage';
 import type { IndexProgressSnapshot } from '../ui/index-progress-snapshot';
+import { checkObsidianSyncSidecarBlock } from '../sidecar/obsidian-sync-check';
 import {
     getBackendOverride, setBackendOverride, isWebgpuDemoted, clearWebgpuDemoted,
     getStartupWarm, setStartupWarm, isMobilePlatform,
@@ -487,6 +488,17 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
         // Obsidian's "Excluded files" is running (e.g. a folder was un-excluded).
         this.exclusionBannerHost = containerEl.createDiv({ cls: 'seek-exclusion-banner-host' });
         this.paintExclusionBanner();
+
+        if (this.s.sidecarEnabled && !this.s.sidecarHiddenIndexExpert) {
+            const syncWarn = checkObsidianSyncSidecarBlock(this.app, 'Seek Index');
+            if (syncWarn) {
+                containerEl.createDiv({ cls: 'seek-inline-warn', text: syncWarn.message });
+            }
+        }
+
+        if (this.s.sidecarEnabled && this.fleetStatus?.waiting) {
+            containerEl.createDiv({ cls: 'seek-inline-warn', text: this.fleetStatus.copy });
+        }
 
         if (this.plugin.indexHealthState === 'degraded') {
             const warn = containerEl.createDiv({ cls: 'seek-inline-warn' });

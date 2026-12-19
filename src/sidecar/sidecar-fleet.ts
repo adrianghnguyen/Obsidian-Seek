@@ -75,16 +75,20 @@ export function mayEmbedCatchUp(role: ResolvedSidecarRole): boolean {
     return role === 'producer' || role === 'contributor';
 }
 
-/** Dual-open: a hidden window with a peer present must not write or compact. */
+/** Dual-open: a hidden window with a peer present must not write or compact.
+ * Exception: a producer finishing a full reindex already ran clearDevice() at
+ * pass start — dropping its flush would destroy the prior sidecar and leave
+ * zero meta/shards on disk. */
 export function mayWriteSidecar(
     role: ResolvedSidecarRole,
     isHidden: boolean,
     anyPeerPresent: boolean,
     waitingForProducer: boolean,
+    mode: 'full' | 'incremental' = 'incremental',
 ): boolean {
     if (waitingForProducer) return false;
+    if (mode === 'full' && role === 'producer') return true;
     if (isHidden && anyPeerPresent) return false;
-    void role;
     return true;
 }
 

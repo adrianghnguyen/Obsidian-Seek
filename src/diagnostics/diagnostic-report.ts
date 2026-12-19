@@ -35,6 +35,7 @@ import { LOG_SCHEMA_VERSION } from '../types/types';
 import { redactEntries } from './redact';
 import { summarizeScalingHistory } from './scaling-health';
 import { detectPeriodicStalls, describePeriodicStalls } from './stall-pattern';
+import { checkObsidianSyncSidecarBlock, type ObsidianSyncBlockWarning } from '../sidecar/obsidian-sync-check';
 
 // The report is the only shared (single-writer-at-a-time, full-overwrite) file,
 // and the only one kept at the vault ROOT — it must stay a real vault file so the
@@ -93,6 +94,8 @@ export interface ReportData {
     // a redaction or a genuinely odd filename, and so a reporter can prove which
     // mode they shared in.
     redacted: boolean;
+    /** Present when Obsidian Sync's per-device settings block `Seek Index/`. */
+    obsidianSyncWarning?: ObsidianSyncBlockWarning | null;
     entries: LogEntry[];
 }
 
@@ -184,6 +187,7 @@ export async function buildReportData(logger: DiagnosticLoggerHost, redact = fal
     // A fresh salt per report: tokens correlate within this file and nowhere
     // else, so two reports from the same vault can't be cross-matched.
     const reported = redact ? redactEntries(trimmed, randReportSalt()) : trimmed;
+    const obsidianSyncWarning = checkObsidianSyncSidecarBlock(logger.app, 'Seek Index');
     return {
         generated: new Date().toISOString(),
         schemaVersion: LOG_SCHEMA_VERSION,
@@ -196,6 +200,7 @@ export async function buildReportData(logger: DiagnosticLoggerHost, redact = fal
         devices: [...byDevice.entries()].sort((a, b) => b[1] - a[1]).map(([id, count]) => ({ id, count })),
         caps: REPORT_CAPS,
         redacted: redact,
+        ...(obsidianSyncWarning ? { obsidianSyncWarning } : {}),
         entries: reported,
     };
 }
@@ -228,6 +233,9 @@ export function summarizeReport(d: ReportData): string {
         ? '\n> [!info] Redacted report — note paths, titles, and query text were replaced by salted tokens (`note-3f9a21c4.md`). Identical tokens mean the identical note, so the diagnostics still read. Please still skim before sharing.'
         : '\n> [!warning] Review before sharing — this report includes your recent search queries and matching note paths (but **not** note contents). Turn on **Redact report** in Seek settings to replace them with anonymous tokens.');
     lines.push(`\n**Full data:** \`${REPORT_JSON_PATH}\` — parse that for analysis; this \`.md\` is a human summary.`);
+    if (d.obsidianSyncWarning) {
+        lines.push(`\n> [!warning] ${d.obsidianSyncWarning.message}`);
+    }
     lines.push('\n## At a Glance');
     lines.push(`- This device: \`${d.thisDevice}\` · session \`${d.thisSession}\``);
     lines.push(`- Events: ${d.includedCount} in report${d.includedCount < d.entryCount ? ` of ${d.entryCount} total (older high-volume entries capped — see \`caps\` in the JSON)` : ''} · ${d.firstTimestamp} → ${d.lastTimestamp}`);

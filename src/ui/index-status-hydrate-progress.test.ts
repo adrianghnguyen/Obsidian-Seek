@@ -146,6 +146,24 @@ describe('IndexStatusReporter hydrate progress', () => {
         expect(visibleProgressText(report.label)).toContain('0 / 63');
     });
 
+    it('parked wait-for-producer without active hydrate omits misleading 0 / N · 0% counts', () => {
+        const report = IndexStatusReporter.compute({
+            ...idle,
+            waitingForSidecar: true,
+            hydrating: false,
+            searchableChunks: 0,
+            inventoryFiles: 0,
+            indexableNotes: 4056,
+        });
+        expect(report.mode).toBe('restoring');
+        expect(report.health).toBe('restoring');
+        expect(report.progress.units).toBeNull();
+        expect(report.label).toBe(INDEX_STATUS_COPY.restoring.label);
+        expect(report.compact).toBe(INDEX_STATUS_COPY.restoring.compact);
+        expect(report.label).not.toContain('4,056');
+        expect(report.compact).not.toContain('0%');
+    });
+
     it('surfaces skipped partial notes in restoring copy', () => {
         const report = IndexStatusReporter.compute({
             ...idle,
