@@ -72,7 +72,7 @@ import {
     type StoreOpenRetryScheduler,
 } from './index/index-store-lock';
 import { sweepOrphanTmpFiles } from './sidecar/sidecar';
-import type { SeekSettings, IndexCompleteEntry, LoadEntry, ModelDeliveryEntry, ScoredChunk, SearchEntry } from './types/types';
+import type { SeekSettings, IndexCompleteEntry, LoadEntry, ModelDeliveryEntry, ScoredChunk, SearchEntry, Device } from './types/types';
 import { DEFAULT_SETTINGS, migrateSettings, forceSharedSidecarLocation } from './types/types';
 import { moveSidecarFiles } from './sidecar/sidecar-location';
 import { IndexStore, indexDbPrefix, isTransientIdbUnavailable, isStoreOpTimeout, isStoreSchemaIncompleteError } from './index/index-store';
@@ -359,6 +359,11 @@ export default class SeekPlugin extends Plugin {
     // full reindex (cold build + a manual kick) can otherwise pass the guard,
     // steal the status-bar job, and queue a wipe behind the pass that is running.
     private fullReindexInFlight = false;
+    private indexPauseRequested = false;
+    private indexPaused = false;
+    private commitRetryTimer: number | null = null;
+    get isIndexPaused(): boolean { return this.indexPaused; }
+    get activeBackend(): Device | null { return this.embedder.loaded ? this.embedder.device : null; }
     private fullReindexGen = 0;
     private fullReindexRun: Promise<boolean> | null = null;
     /** Settings Recover / Resume / Force reset — distinct from fullReindexInFlight. */
@@ -569,6 +574,8 @@ export default class SeekPlugin extends Plugin {
             dirtyQueueSize: this.dirtyQueue.size,
             flushing: this.flushing,
             energySaver: getEnergySaver(),
+            indexPaused: this.indexPaused,
+            activeBackend: this.activeBackend,
         });
     }
 
@@ -2054,6 +2061,10 @@ export default class SeekPlugin extends Plugin {
         // First thing, synchronously: a session whose record isn't closed at
         // next boot reads as a crash. Reload/disable/quit all pass through here.
         this.forensics?.markCleanEnd();
+        if (this.commitRetryTimer !== null) {
+            window.clearTimeout(this.commitRetryTimer);
+            this.commitRetryTimer = null;
+        }
         if (this.indexDeltaNotifyTimer != null) {
             window.clearTimeout(this.indexDeltaNotifyTimer);
             this.indexDeltaNotifyTimer = null;
@@ -3719,6 +3730,7 @@ export default class SeekPlugin extends Plugin {
                     // The drain reached an empty delta — any exclusion change it was
                     // backfilling is now reflected in the index. Clear the banner.
                     this.clearExclusionChange();
+                    this.armCommitRetry();
                     void this.orchestrator.stampChunkerIfCaughtUp().then(stamped => {
                         if (stamped && this.degradedReason === 'version') {
                             this.indexHealth = 'healthy';
@@ -4029,6 +4041,8 @@ export default class SeekPlugin extends Plugin {
             this.attachOrchestrator(this.resolveSidecarIndexDir());
         }
         this.fullReindexInFlight = true;
+        this.indexPauseRequested = false;
+        this.indexPaused = false;
         const run = this.executeFullReindexBody(gen, opts);
         this.fullReindexRun = run;
         try {
@@ -4137,24 +4151,35 @@ export default class SeekPlugin extends Plugin {
                 opts?.onProgress?.(msg);
                 this.indexProgress.updateFromProgress(msg, jobId!);
                 this.notifyIndexActivityChanged();
-            }, { storeAlreadyReset: cleanSlate.idbNuked || cleanSlate.idbFallbackClear });
+            }, {
+                storeAlreadyReset: cleanSlate.idbNuked || cleanSlate.idbFallbackClear,
+                isPaused: () => this.indexPauseRequested,
+            });
             if (!stillCurrent()) return false;
-            const summary = [
-                result.pass ? '✅' : '❌',
-                `${result.filesIndexed} files`,
-                `${result.chunksIndexed} chunks`,
-                `${(result.totalDurationMs / 1000).toFixed(1)} s`,
-                `${result.chunksPerSec.toFixed(1)} ch/s`,
-            ].join(' · ');
-            new Notice(`Seek reindex: ${summary}`, 10000);
+            if (result.paused) {
+                this.indexPaused = true;
+                this.indexPauseRequested = false;
+                new Notice(`Seek reindex paused (${result.filesIndexed} files saved). Resume from Settings → Seek.`, 8000);
+                succeeded = true;
+            } else {
+                const summary = [
+                    result.pass ? '✅' : '❌',
+                    `${result.filesIndexed} files`,
+                    `${result.chunksIndexed} chunks`,
+                    `${(result.totalDurationMs / 1000).toFixed(1)} s`,
+                    `${result.chunksPerSec.toFixed(1)} ch/s`,
+                ].join(' · ');
+                new Notice(`Seek reindex: ${summary}`, 10000);
 
-            await this.emitStorageSnapshot('post-reindex');
-            this.indexHealth = 'healthy';
-            this.degradedReason = null;
-            this.peerSyncPending = false;
-            this.identityHealNotified = false;
-            this.indexDropRecovering = false;
-            succeeded = true;
+                await this.emitStorageSnapshot('post-reindex');
+                this.indexHealth = 'healthy';
+                this.degradedReason = null;
+                this.peerSyncPending = false;
+                this.identityHealNotified = false;
+                this.indexDropRecovering = false;
+                succeeded = true;
+            }
+            this.armCommitRetry();
         } catch (e) {
             if (!stillCurrent()) return false;
             await this.store.open().catch(() => {});
@@ -4173,6 +4198,42 @@ export default class SeekPlugin extends Plugin {
             await this.recoverAfterFailedDrop('full-reindex', { allowColdBuild: false });
         }
         return succeeded;
+    }
+
+    pauseIndexing(): void {
+        if (!this.isIndexing) return;
+        this.indexPauseRequested = true;
+        this.notifyIndexActivityChanged();
+    }
+
+    async resumeIndexing(): Promise<void> {
+        if (!this.indexPaused) return;
+        this.indexPaused = false;
+        this.indexPauseRequested = false;
+        this.catchUpPending = true;
+        this.notifyIndexActivityChanged();
+        this.runCatchUp();
+    }
+
+    private armCommitRetry(): void {
+        const at = typeof this.orchestrator?.nextCommitRetryAt === 'function'
+            ? this.orchestrator.nextCommitRetryAt()
+            : null;
+        if (at === null) return;
+        if (this.commitRetryTimer !== null) window.clearTimeout(this.commitRetryTimer);
+        this.commitRetryTimer = window.setTimeout(() => {
+            this.commitRetryTimer = null;
+            if (this.unloading) return;
+            if (activeDocument.hidden || this.catchUpRunning || this.indexPaused) {
+                this.commitRetryTimer = window.setTimeout(() => {
+                    this.commitRetryTimer = null;
+                    this.armCommitRetry();
+                }, 60_000);
+                return;
+            }
+            this.catchUpPending = true;
+            this.runCatchUp();
+        }, Math.max(0, at - Date.now()) + 1_000);
     }
 
     getWorkflowCoordinator(): WorkflowCoordinator {
@@ -4227,7 +4288,7 @@ export default class SeekPlugin extends Plugin {
             for (let i = entries.length - 1; i >= 0; i--) {
                 if (entries[i].type !== 'index-complete') continue;
                 const ic = entries[i] as IndexCompleteEntry;
-                if (ic.mode !== 'full') continue;
+                if (ic.mode !== 'full' || ic.paused) continue;
                 lastFullAt = ic.timestamp;
                 lastFullDurationMs = ic.totalDurationMs;
                 break;

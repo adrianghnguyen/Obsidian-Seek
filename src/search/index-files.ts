@@ -18,6 +18,7 @@ export interface IndexFilesContext {
     chunker: MarkdownChunker;
     isQuarantined: (path: string) => boolean;
     quarantineUnreadable: (path: string) => void;
+    isCommitBackedOff?: (file: TFile) => boolean;
     // Seam for the live indexable-file set so computeDelta routes through the
     // orchestrator's overridable method (thin test harnesses stub it).
     indexableLiveFiles: () => TFile[];
@@ -140,6 +141,7 @@ export interface IndexFilesContext {
             // dropped record makes classifyFileDelta report 'dirty' forever (see
             // the quarantine field comment), wedging every computeDelta caller.
             if (ctx.isQuarantined(f.path)) continue;
+            if (ctx.isCommitBackedOff?.(f)) continue;
             const prev = stored.get(f.path);
             let decision = classifyFileDelta(prev, f.stat.mtime, undefined, PLUGIN_VERSION, CHUNKER_VERSION);
             if (decision === 'check-bytes') {

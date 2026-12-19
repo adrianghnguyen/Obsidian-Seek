@@ -44,7 +44,7 @@ import type { App } from 'obsidian';
 import { Notice, TFile } from 'obsidian'; // value imports: reindexDelta uses `instanceof TFile`; the quota gate toasts
 import type { Chunk, ChunkMeta, ScoredChunk, SearchEntry, SearchPartial, IndexCompleteEntry, IndexProgressEntry, ResetEntry, DeltaApplyEntry, QueryFilters, FilterContext, SeekSettings, MemorySnapshot } from '../types/types';
 import { snapshotMemory, memoryDelta, distributionStats } from '../types/types';
-import { MarkdownChunker, cyrb53Hex } from '../index/chunker';
+import { CHUNKER_VERSION, MarkdownChunker, cyrb53Hex } from '../index/chunker';
 import { extractBaseDocs } from '../index/base-extractor';
 import { MultiFieldBM25 } from './bm25';
 import { buildSynonymMap, chunkDeclaresAlias, type SynonymMap } from './synonyms';
@@ -244,6 +244,39 @@ export class SearchOrchestrator {
     private static readonly UNREADABLE_QUARANTINE_MS = 30 * 60 * 1000; // 30 min
     private unreadableQuarantine = new Map<string, number>();
 
+    // Bounded retry backoff for per-file commit failures (abort/transient IDB).
+    // Attempts are spaced by COMMIT_RETRY_BACKOFF_MS; after the last step the
+    // path is parked until its content changes (mtime moves), the next full
+    // reindex, or a plugin reload.
+    static readonly COMMIT_RETRY_BACKOFF_MS = [60_000, 10 * 60_000, 60 * 60_000];
+    private commitFailures = new Map<string, { attempts: number; until: number; mtime: number }>();
+
+    private noteCommitFailure(file: TFile): void {
+        const prev = this.commitFailures.get(file.path);
+        const attempts = prev && prev.mtime === file.stat.mtime ? prev.attempts + 1 : 1;
+        const steps = SearchOrchestrator.COMMIT_RETRY_BACKOFF_MS;
+        const until = attempts <= steps.length ? Date.now() + steps[attempts - 1] : Number.POSITIVE_INFINITY;
+        this.commitFailures.set(file.path, { attempts, until, mtime: file.stat.mtime });
+        if (until === Number.POSITIVE_INFINITY) {
+            console.warn(`[seek] commit failed ${attempts}× — parking until the note changes or the next full reindex: ${file.path}`);
+        }
+    }
+
+    private isCommitBackedOff(f: TFile): boolean {
+        const e = this.commitFailures.get(f.path);
+        if (!e) return false;
+        if (f.stat.mtime !== e.mtime) { this.commitFailures.delete(f.path); return false; }
+        return Date.now() < e.until;
+    }
+
+    nextCommitRetryAt(): number | null {
+        let next: number | null = null;
+        for (const e of this.commitFailures.values()) {
+            if (Number.isFinite(e.until) && (next === null || e.until < next)) next = e.until;
+        }
+        return next;
+    }
+
     // Last time the "storage full" Notice was shown (epoch ms). Rate-limits the
     // toast across passes (see QUOTA_NOTICE_MIN_INTERVAL_MS); the check line +
     // forensics beat still record every affected pass.
@@ -392,10 +425,10 @@ export class SearchOrchestrator {
 
     // Full reindex. Drops the database, walks all markdown, re-embeds everything.
     // Serialized against deltas via the write mutex (a delta mid-nuke would throw).
-    async reindexAll(onProgress?: (msg: string) => void, opts: { shouldContinue?: () => boolean; storeAlreadyReset?: boolean } = {}): Promise<IndexCompleteEntry> {
+    async reindexAll(onProgress?: (msg: string) => void, opts: { shouldContinue?: () => boolean; storeAlreadyReset?: boolean; isPaused?: () => boolean } = {}): Promise<IndexCompleteEntry> {
         let result: IndexCompleteEntry;
         try {
-            const inner = await this.coord.runExclusive(() => this.reindexAllInner(onProgress, opts.shouldContinue, opts.storeAlreadyReset));
+            const inner = await this.coord.runExclusive(() => this.reindexAllInner(onProgress, opts.shouldContinue, opts.storeAlreadyReset, opts.isPaused));
             result = inner.entry;
             // 1C: the pass only PACKAGED its sidecar flush; run it now that the
             // mutex has released, still awaited so "reindexAll resolved ⇒ sidecar
@@ -559,14 +592,15 @@ export class SearchOrchestrator {
         }
     }
 
-    private async reindexAllInner(onProgress?: (msg: string) => void, shouldContinue?: () => boolean, storeAlreadyReset?: boolean): Promise<{ entry: IndexCompleteEntry; sidecarJob: SidecarFlushJob | null }> {
+    private async reindexAllInner(onProgress?: (msg: string) => void, shouldContinue?: () => boolean, storeAlreadyReset?: boolean, isPaused?: () => boolean): Promise<{ entry: IndexCompleteEntry; sidecarJob: SidecarFlushJob | null }> {
         const overallStart = performance.now();
         const memBefore = await snapshotMemory();
 
         // A full reindex re-attempts every file regardless of quarantine — clear
-        // the backoff map so a file that has since become readable (e.g. an
-        // iCloud placeholder that finished downloading) isn't skipped here too.
+        // the backoff maps so a file that has since become readable or whose
+        // commit failed previously isn't skipped here.
         this.unreadableQuarantine.clear();
+        this.commitFailures.clear();
 
         const resetStart = performance.now();
         let pre = { chunks: 0, embeddings: 0, binary: 0, files: 0 };
@@ -630,7 +664,7 @@ export class SearchOrchestrator {
         // files while the user searches — see embedAndCommitFiles' budget comment).
         // The engine's sidecar flush comes back PACKAGED (1C) and rides through to
         // reindexAll, which runs it after the mutex releases.
-        const result = await this.embedAndCommitFiles(files, 'full', onProgress, overallStart, memBefore, { shouldContinue });
+        const result = await this.embedAndCommitFiles(files, 'full', onProgress, overallStart, memBefore, { shouldContinue, isPaused });
 
         // Bump dataGeneration on COMPLETION. main.ts invalidates once BEFORE the
         // reindex, but a search firing during the rebuild then caches the frame /
@@ -694,6 +728,7 @@ export class SearchOrchestrator {
             // until this returns true (a search query is in flight), then idle-pace.
             // Omitted: every incremental dispatch idle-paces (flush, workflow, mobile).
             isQueryInFlight?: () => boolean;
+            isPaused?: () => boolean;
         } = {},
     ): Promise<{ entry: IndexCompleteEntry; sidecarJob: SidecarFlushJob | null; quarantineUnwound: number }> {
         // Per-bucket rolling-buffer embed. Each chunk lands in the buffer for
@@ -1070,6 +1105,7 @@ export class SearchOrchestrator {
                 } else {
                     filesCommitted++;
                 }
+                this.commitFailures.delete(p.fs.file.path);
                 // Real progress for the catch-up drain — quarantined files too:
                 // their record is written, so they are non-dirty by the drain's
                 // own criterion and must not be re-fed to the embed loop.
@@ -1089,7 +1125,11 @@ export class SearchOrchestrator {
                 // (S2). Still per-file skip, not a pass abort — quota can clear
                 // mid-pass (another app releases space), and the un-committed files
                 // stay dirty for catch-up either way.
-                if (isQuotaError(ce)) filesSkippedQuota++;
+                if (isQuotaError(ce)) {
+                    filesSkippedQuota++;
+                } else {
+                    this.noteCommitFailure(p.fs.file);
+                }
                 await this.logger.appendError(`commitFile:${p.fs.file.path}`, ce);
             }
         };
@@ -1232,6 +1272,7 @@ export class SearchOrchestrator {
             tokenError?: unknown;
         }
 
+        let paused = false;
         let stopPass = false;
         let fileCursor = 0;
         while (fileCursor < files.length && !stopPass) {
@@ -1246,6 +1287,7 @@ export class SearchOrchestrator {
             const prepared: PreparedFile[] = [];
             for (const file of slice) {
                 if (this.disposed || shouldStopIncremental()) break;
+                if (budget.isPaused?.()) { paused = true; stopPass = true; break; }
                 const fileStart = performance.now();
                 // Snapshot mtime BEFORE the read so the committed file-record reflects
                 // the version we actually index, even if the file is edited mid-pass
@@ -1479,6 +1521,9 @@ export class SearchOrchestrator {
             this.forensics?.beat('index-quota-exhausted', { files: filesSkippedQuota, mode });
             this.quotaToast();
         }
+        if (paused) {
+            checksExtra.push('⚠️ paused by user — remaining notes stay queued for resume');
+        }
         emitLiveProgress();
         await this.emitProgress('embed', files.length, files.length, totalChunks, performance.now() - overallStart);
 
@@ -1686,6 +1731,7 @@ export class SearchOrchestrator {
             longTaskCount: longTaskRollup.count,
             longTaskMs: parseFloat(longTaskRollup.ms.toFixed(2)),
             pass: (totalChunks > 0 || chunksReconciled > 0) && skipRate <= SKIP_RATE_FAIL,
+            ...(mode === 'full' ? { paused } : {}),
             checks,
         };
         const scaling = assessIndexScaling(entry, { configuredInFlightCap: this.settings.embedInFlightMax });
@@ -1712,6 +1758,7 @@ export class SearchOrchestrator {
             chunker: this.chunker,
             isQuarantined: (p) => this.isQuarantined(p),
             quarantineUnreadable: (p) => this.quarantineUnreadable(p),
+            isCommitBackedOff: (f) => this.isCommitBackedOff(f),
             indexableLiveFiles: () => this.indexableLiveFiles(),
         };
     }
@@ -2022,6 +2069,25 @@ export class SearchOrchestrator {
 
                 // Phase 2: embed dirty files (only when we can do it now).
                 const indexable = dirtyPaths.filter(p => this.shouldIndex(p));
+                let liveDirty = indexable;
+                if (opts.embed && indexable.length > 0) {
+                    const checked: string[] = [];
+                    for (const p of indexable) {
+                        const f = this.app.vault.getAbstractFileByPath(p);
+                        if (!(f instanceof TFile)) continue;
+                        const prev = await this.store.getFileRecord(p);
+                        let decision = classifyFileDelta(prev, f.stat.mtime, undefined, PLUGIN_VERSION, CHUNKER_VERSION);
+                        if (decision === 'check-bytes') {
+                            try {
+                                decision = classifyFileDelta(prev, f.stat.mtime, cyrb53Hex(await this.app.vault.cachedRead(f)), PLUGIN_VERSION, CHUNKER_VERSION);
+                            } catch {
+                                decision = 'dirty';
+                            }
+                        }
+                        if (decision === 'dirty') checked.push(p);
+                    }
+                    liveDirty = checked;
+                }
                 let embedded: IndexCompleteEntry | null = null;
                 let deferredEmbed = 0;
                 let sidecarHydrated = 0;
@@ -2048,8 +2114,8 @@ export class SearchOrchestrator {
                     || (storedId.promptVersion ?? 1) !== (liveId.promptVersion ?? 1)
                     || (storedMeta.embeddingDim > 0 && storedMeta.embeddingDim !== liveId.dim)
                 );
-                if (opts.embed && !modelDrift && indexable.length > 0) {
-                    const allDirty = indexable
+                if (opts.embed && !modelDrift && liveDirty.length > 0) {
+                    const allDirty = liveDirty
                         .map(p => this.app.vault.getAbstractFileByPath(p))
                         .filter((f): f is TFile => f instanceof TFile);
                     // Per-BURST file cap (maxFiles), applied here rather than inside

@@ -129,6 +129,10 @@ export interface IndexStatusReport {
      * consumer of this flag (mode catch-up-paused), not its owner.
      */
     energySaver: boolean;
+    /** True when a manual full reindex was paused mid-run and awaits Resume. */
+    indexPaused?: boolean;
+    /** Active embedder backend label while indexing (single producer). */
+    backendLabel?: string | null;
 }
 
 export interface IndexStatusReporterInput extends IndexUiStatusInput {
@@ -148,6 +152,8 @@ export interface IndexStatusReporterInput extends IndexUiStatusInput {
     dirtyQueueSize?: number;
     flushing?: boolean;
     energySaver?: boolean;
+    indexPaused?: boolean;
+    activeBackend?: 'webgpu' | 'wasm' | null;
 }
 
 export function normalizeHydrateProgress(
@@ -338,6 +344,7 @@ export class IndexStatusReporter {
             mode = 'updating';
         }
         const energySaver = !!input.energySaver;
+        const indexPaused = !!input.indexPaused;
         const held = isCatchUpHeldByEnergySaver({
             energySaver,
             catchUpRunning: !!input.catchUpRunning,
@@ -382,6 +389,14 @@ export class IndexStatusReporter {
                 help = `${INDEX_STATUS_HELP['catch-up-paused']} ${queued} note${queued === 1 ? '' : 's'} waiting.`;
             }
         }
+        if (indexPaused && !jobActive && (mode === 'ok' || mode === 'starting' || mode === 'none')) {
+            copy = { ...copy, label: 'Indexing paused', compact: 'Paused', tone: 'mid' };
+            help = 'Full reindex paused. Resume from Settings → Seek to finish the remaining notes.';
+        }
+        const indexingLike = mode === 'full-reindex' || mode === 'catching-up' || mode === 'indexing' || mode === 'updating' || !!input.indexing;
+        const backendLabel = indexingLike
+            ? (input.activeBackend === 'webgpu' ? 'Indexing on GPU (WebGPU)' : input.activeBackend === 'wasm' ? 'Indexing on CPU' : null)
+            : null;
         return {
             mode,
             health,
@@ -396,6 +411,8 @@ export class IndexStatusReporter {
                 units: blocked ? null : progress.units,
             },
             energySaver,
+            indexPaused,
+            backendLabel,
         };
     }
 }

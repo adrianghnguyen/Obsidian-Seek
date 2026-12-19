@@ -6,7 +6,7 @@ import {
     resolveIndexProgressPhase,
     type IndexProgressSnapshot,
 } from './index-progress-snapshot';
-import { INDEX_STATUS_COPY, resolveIndexStatusHelpForMode, type IndexStatusReport } from './index-status-report';
+import { INDEX_STATUS_COPY, IndexStatusReporter, resolveIndexStatusHelpForMode, type IndexStatusReport } from './index-status-report';
 import { indexPercent } from './index-eta';
 import { renderIndexStatusCard } from './index-status-card';
 import { formatStableFileFraction } from './index-progress-format';
@@ -480,5 +480,52 @@ describe('three surfaces read the same snapshot', () => {
         expect(snap.speed?.done).toBe(34);
         expect(snap.speed?.chunksDone).toBe(88);
         expect(snap.tokensDone).toBe(62_081);
+    });
+
+    it('computes backendLabel and indexPaused once in the producer snapshot', () => {
+        const base = {
+            booting: false,
+            hydrating: false,
+            waitingForSidecar: false,
+            peerSyncPending: false,
+            storeLocked: false,
+            stuck: false,
+            health: 'healthy' as const,
+            reason: null,
+            searchableChunks: 100,
+            inventoryFiles: 100,
+            goodEnough: true,
+        };
+        const gpuReport = IndexStatusReporter.compute({
+            ...base,
+            indexing: true,
+            jobKind: 'full',
+            job: { done: 10, total: 100, kind: 'full' },
+            activeBackend: 'webgpu',
+        });
+        expect(gpuReport.backendLabel).toBe('Indexing on GPU (WebGPU)');
+        const gpuSnap = buildIndexProgressSnapshot({ report: gpuReport, job: { done: 10, total: 100, kind: 'full' }, speed: null });
+        expect(gpuSnap.backendLabel).toBe('Indexing on GPU (WebGPU)');
+
+        const cpuReport = IndexStatusReporter.compute({
+            ...base,
+            indexing: true,
+            jobKind: 'full',
+            job: { done: 10, total: 100, kind: 'full' },
+            activeBackend: 'wasm',
+        });
+        expect(cpuReport.backendLabel).toBe('Indexing on CPU');
+
+        const pausedReport = IndexStatusReporter.compute({
+            ...base,
+            indexing: false,
+            indexPaused: true,
+            activeBackend: 'webgpu',
+        });
+        expect(pausedReport.indexPaused).toBe(true);
+        expect(pausedReport.label).toBe('Indexing paused');
+        expect(pausedReport.backendLabel).toBeNull();
+        const pausedSnap = buildIndexProgressSnapshot({ report: pausedReport, job: null, speed: null });
+        expect(pausedSnap.paused).toBe(true);
     });
 });

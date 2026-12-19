@@ -255,6 +255,7 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
     private bm25WeightsOpen = false;
     private reindexPhase: 'idle' | 'confirm' = 'idle';
     private reindexStarting = false;
+    private pausing = false;
     // Recovery row (Retry / Rebuild) shown only while startup is stuck or the store is
     // locked; two-step confirm so a rebuild (full re-embed) can't fire on one click.
     private recoveryRebuildConfirm = false;
@@ -267,6 +268,7 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
     // onProgress callback always paints the current node (robust to close/reopen).
     private progressMeterEl: HTMLProgressElement | null = null;
     private progressLabelEl: HTMLElement | null = null;
+    private progressBackendEl: HTMLElement | null = null;
     // Transient "downloading…" flag for the model section (no byte progress available).
     private modelDownloading = false;
     // Model-delete state: two-step confirm (Delete → Cancel / Delete model) so a
@@ -1294,17 +1296,45 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
 
     private renderReindexRow(containerEl: HTMLElement): void {
         if (this.showIndexingProgress()) {
+            const snap = this.progressSnapshot();
             const row = containerEl.createDiv({ cls: 'seek-progress-row' });
             const head = row.createDiv({ cls: 'seek-progress-head' });
-            head.createDiv({ cls: 'setting-item-name', text: this.statusReport().label });
+            head.createDiv({ cls: 'setting-item-name', text: snap.report.label });
             this.progressLabelEl = head.createDiv({ cls: 'seek-progress-count' });
             this.progressMeterEl = row.createEl('progress', { cls: 'seek-status-meter' }) as HTMLProgressElement;
             this.progressMeterEl.max = 100;
+            this.progressBackendEl = row.createDiv({ cls: 'seek-progress-backend' });
             this.paintProgress();
+            if (snap.kind === 'full') {
+                new Setting(containerEl).addButton(b => {
+                    b.setButtonText(this.pausing ? 'Pausing…' : 'Pause');
+                    if (this.pausing) b.setDisabled(true);
+                    else b.onClick(() => {
+                        this.pausing = true;
+                        this.plugin.pauseIndexing();
+                        this.rerender();
+                    });
+                });
+            }
             return;
         }
         this.progressMeterEl = null;
         this.progressLabelEl = null;
+        this.progressBackendEl = null;
+        this.pausing = false;
+
+        if (this.plugin.isIndexPaused) {
+            const snap = this.progressSnapshot();
+            new Setting(containerEl)
+                .setName('Indexing paused')
+                .setDesc(`${snap.filesDone.toLocaleString()} of ${snap.filesTotal.toLocaleString()} notes indexed. The rest stay queued — resume to finish. Notes you add or change while paused are picked up automatically.`)
+                .addButton(b => b.setButtonText('Resume').setCta().onClick(() => {
+                    void this.plugin.resumeIndexing();
+                    this.rerender();
+                }));
+            this.renderReindexNote(containerEl);
+            return;
+        }
 
         if (this.reindexPhase === 'confirm') {
             new Setting(containerEl)
@@ -1496,6 +1526,9 @@ export class SeekSettingTab extends PluginSettingTab implements SettingsTelemetr
         if (this.progressLabelEl) {
             const line = formatStableLabelProgress(snap.filesDone, snap.filesTotal, pct);
             this.progressLabelEl.setText(eta ? `${line} · ${eta} left` : line);
+        }
+        if (this.progressBackendEl) {
+            this.progressBackendEl.setText(snap.backendLabel ?? '');
         }
         if (snap.filesDone >= snap.filesTotal) {
             this.reindexStarting = false;

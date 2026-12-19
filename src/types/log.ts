@@ -194,6 +194,8 @@ export interface IndexCompleteEntry {
     /** Renderer long tasks ≥250 ms during this pass (Electron renderer jank). */
     longTaskCount?: number;
     longTaskMs?: number;
+    // Manual pause (design B): the user paused a FULL reindex mid-run.
+    paused?: boolean;
     pass: boolean;
     checks: string[];
 }

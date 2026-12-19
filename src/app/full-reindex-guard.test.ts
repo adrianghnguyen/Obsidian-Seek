@@ -164,7 +164,7 @@ describe('runFullReindex takeover', () => {
         expect(executeFullReindexCleanSlate).toHaveBeenCalledTimes(1);
         expect(reindexAll).toHaveBeenCalledWith(
             expect.any(Function),
-            { storeAlreadyReset: true },
+            expect.objectContaining({ storeAlreadyReset: true, isPaused: expect.any(Function) }),
         );
     });
 

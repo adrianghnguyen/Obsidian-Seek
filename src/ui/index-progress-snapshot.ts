@@ -115,6 +115,7 @@ export interface IndexProgressSnapshot {
     /** Rough remaining-time bucket, or null when throughput is unknown. */
     eta: string | null;
     paused: boolean;
+    backendLabel?: string | null;
     aligningExclusions: boolean;
     report: IndexStatusReport;
     /** Display job — hydrate counts win over a leftover catch-up job. */
@@ -347,7 +348,8 @@ export function buildIndexProgressSnapshot(input: IndexProgressSnapshotInput): I
         tokensDone,
         elapsedMs,
         eta,
-        paused,
+        paused: paused || !!report.indexPaused,
+        backendLabel: report.backendLabel ?? null,
         aligningExclusions,
         report,
         job,
