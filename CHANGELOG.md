@@ -4,6 +4,32 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.17.0-beta.1
+
+Beta 1.17.0-beta.1: backports upstream Obsidian-Seek 1.2.0–1.3.1 improvements (offline cached model loading, ribbon icon, double-open guard, top-aligned CM6 scroll, typo/prefix ranking, display-chunk selection, pause/resume full reindex, commit retry backoff, Synonyms v2 piped-wikilink mining, and opt-in BM25F scoring).
+
+### Added
+
+- **Ribbon search icon.** Registers `Seek search` in the ribbon before any `await` in `onload()` so Obsidian mobile quick-access resolves it reliably.
+- **Double-open guard (`OpenGate`).** Suppresses rapid duplicate opens from double-clicks or held Enter while respecting `keepSearchOpenOnTabSplit` and releasing on missing files or errors.
+- **Top-aligned chunk scroll (`chunk-scroll.ts`).** Scrolls opened CM6 editors so the matched line lands near the top of the viewport (`48 px` margin) instead of centering tall chunks.
+- **Display-chunk selection (`display-chunk.ts`).** Selects the best display/scroll chunk post-dedup without altering rank scores, ignoring markdown link targets and URLs.
+- **Pause/resume full reindex & backend label.** Adds `pauseIndexing()` / `resumeIndexing()`, Settings controls, and the GPU/CPU backend label through the single `IndexStatusReporter` / `buildIndexProgressSnapshot` producer.
+- **Synonyms v2 (`link-dict.ts` & phrase triggers).** Mines piped wikilinks (`[[Target|alias]]`), supports `buildPhraseMap` / `matchPhrases`, and adds the `synv2` CLI override without breaking the persisted index schema.
+- **Opt-in BM25F scoring engine (`bm25f.ts`).** Adds Robertson-Zaragoza-Taylor BM25F behind `bm25f: false` (default off) with a Settings toggle, `matchedTermMask` parity for `dedupByPath`, and `seek:search` overrides (`bm25f=`, `title=`, `aliases=`, `props=`, `body=`, `k1=`).
+
+### Changed
+
+- **Typo ceilings & title prefix/typo boosts.** Adds fuzzy-aware score ceilings (`queryBoundAndTerms` + `hasPrefixExtension`) and partial `titlePrefixCredit` / `titleFuzzyCredit` composed cleanly with `PARTIAL_TITLE_SCALE = 0.45`.
+- **Tokenizer idle lifecycle.** Introduces a separate 10-minute `TOKENIZER_IDLE_UNLOAD_MS` scope so the standalone tokenizer stays warm across 5-minute reconcile ticks.
+- **Commit retry backoff & mutex re-classification.** Adds `COMMIT_RETRY_BACKOFF_MS` (`[60s, 10m, 60m]`), parks deterministic IDB failures, and re-classifies dirty paths under the mutex in `reindexDelta`.
+
+### Fixed
+
+- **Offline cached model loading (`makeOfflineFetch`).** Falls back from `/resolve/main/` to pinned `/resolve/<revision>/` entries in `transformers-cache` for both `freshTransformers()` and the Blob worker (`EMBED_WORKER_BODY`), gated on `!isLocalBase`.
+- **Unexpected GPU-loss guard.** Filters `reason === 'destroyed'` on `webgpu-device-lost` so intentional teardowns do not trip GPU-loss failures.
+- **Mobile modal padding override.** Adds the `0-5-0` `.modal-container .modal.seek-modal.seek-mobile .modal-content { padding: 0; }` rule for themes such as Baseline.
+
 ## 1.16.3-beta.4
 
 Beta 1.16.3-beta.4: adds right-click editor selection search with lightweight Markdown cleanup and link replacement over the highlighted phrase.
