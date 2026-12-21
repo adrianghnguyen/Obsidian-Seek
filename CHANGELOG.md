@@ -4,6 +4,10 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.17.0-beta.2
+
+Beta 1.17.0-beta.2: pre-fills `Seek: Search` from the active Live Preview / Source editor selection when invoked via your bound hotkey or the Command Palette.
+
 ### Changed
 
 - **Pre-fill `Seek: Search` from editor selection.** Invoking `Seek: Search` (`id: search`, via the Command Palette or whatever hotkey you bind to it) now reads any active selection in Live Preview / Source mode using `captureActiveEditorSelection`, cleans lightweight Markdown formatting while preserving Seek filters, runs the query immediately, and replaces the highlighted range when inserting a link. Reading View is skipped to avoid stale editor selections; when nothing is selected, the modal opens blank as before.
