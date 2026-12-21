@@ -246,6 +246,7 @@ describe('Lifecycle Sequence & Ordering Verification', () => {
             // Command palette: seek:search (internal id: 'search') + remappable modal actions
             const commandIds = addCommandSpy.mock.calls.map(c => (c[0] as { id: string }).id);
             expect(commandIds).toContain('search');
+            expect(commandIds).not.toContain('search-selection');
             expect(commandIds).toContain('search-open');
             expect(commandIds).toContain('search-navigate-up');
             expect(commandIds).toContain('search-insert-link-alias');

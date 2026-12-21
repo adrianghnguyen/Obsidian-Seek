@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
     addSearchSelectionMenuItem,
+    captureActiveEditorSelection,
     captureEditorSelection,
     normalizeSelectionQuery,
     type EditorSelectionSearch,
@@ -148,6 +149,49 @@ describe('addSearchSelectionMenuItem', () => {
         m.triggerClick();
         expect(onSearch).toHaveBeenCalledTimes(1);
         expect(captured).toEqual({
+            query: 'my phrase',
+            range: { from, to },
+        });
+    });
+});
+
+describe('captureActiveEditorSelection', () => {
+    function mockApp(view: unknown) {
+        return {
+            workspace: {
+                getActiveViewOfType: vi.fn(() => view),
+            },
+        };
+    }
+
+    it('returns null when there is no active MarkdownView', () => {
+        expect(captureActiveEditorSelection(mockApp(null) as never)).toBeNull();
+    });
+
+    it('returns null when the active MarkdownView is in Reading View (preview mode)', () => {
+        const view = {
+            getMode: () => 'preview',
+            editor: mockEditor('stale selection'),
+        };
+        expect(captureActiveEditorSelection(mockApp(view) as never)).toBeNull();
+    });
+
+    it('returns null when the active source editor has no usable selection', () => {
+        const view = {
+            getMode: () => 'source',
+            editor: mockEditor('   \n'),
+        };
+        expect(captureActiveEditorSelection(mockApp(view) as never)).toBeNull();
+    });
+
+    it('returns normalized query and editor range when text is selected in source/Live Preview mode', () => {
+        const from = { line: 3, ch: 1 };
+        const to = { line: 3, ch: 22 };
+        const view = {
+            getMode: () => 'source',
+            editor: mockEditor('[[Note|my phrase]]', from, to),
+        };
+        expect(captureActiveEditorSelection(mockApp(view) as never)).toEqual({
             query: 'my phrase',
             range: { from, to },
         });

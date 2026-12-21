@@ -94,7 +94,7 @@ import {
 } from './index/folder-coverage';
 import { SeekSearchModal, type IndexBanner } from './ui/search-modal';
 import { parsePaneType, openFileAtTarget, openBaseAtTarget, type OpenTarget } from './app/open-target';
-import { addSearchSelectionMenuItem } from './app/editor-selection-search';
+import { addSearchSelectionMenuItem, captureActiveEditorSelection } from './app/editor-selection-search';
 import type { InsertLinkInEditorOpts } from './app/insert-link';
 import { SEARCH_MODAL_COMMANDS } from './ui/search-modal-hotkeys';
 import { registerSeekCliHandlers } from './app/cli-handlers';
@@ -1352,7 +1352,11 @@ export default class SeekPlugin extends Plugin {
             // public id is already `<plugin-id>:search` — don't repeat the prefix.
             id: 'search',
             name: 'Search',
-            callback: () => this.openSearchModal(),
+            callback: () => {
+                const selection = captureActiveEditorSelection(this.app);
+                if (selection) this.openSearchModal(selection.query, selection.range);
+                else this.openSearchModal();
+            },
         });
 
         // Search-modal result actions — remappable in Settings → Hotkeys for

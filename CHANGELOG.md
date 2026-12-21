@@ -4,6 +4,10 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+### Changed
+
+- **Pre-fill `Seek: Search` from editor selection.** Invoking `Seek: Search` (`id: search`, via the Command Palette or whatever hotkey you bind to it) now reads any active selection in Live Preview / Source mode using `captureActiveEditorSelection`, cleans lightweight Markdown formatting while preserving Seek filters, runs the query immediately, and replaces the highlighted range when inserting a link. Reading View is skipped to avoid stale editor selections; when nothing is selected, the modal opens blank as before.
+
 ## 1.17.0-beta.1
 
 Beta 1.17.0-beta.1: backports upstream Obsidian-Seek 1.2.0–1.3.1 improvements (offline cached model loading, ribbon icon, double-open guard, top-aligned CM6 scroll, typo/prefix ranking, display-chunk selection, pause/resume full reindex, commit retry backoff, Synonyms v2 piped-wikilink mining, and opt-in BM25F scoring).

@@ -1,7 +1,8 @@
 // Editor context-menu helper for launching Seek pre-filled with the active
 // selection and remembering its editor range so inserting a link replaces it.
 
-import type { Editor, Menu } from 'obsidian';
+import { MarkdownView } from 'obsidian';
+import type { App, Editor, Menu } from 'obsidian';
 import type { InsertLinkInEditorOpts } from './insert-link';
 
 export interface EditorSelectionSearch {
@@ -75,4 +76,12 @@ export function addSearchSelectionMenuItem(
             .onClick(() => onSearch(selection));
     });
     return true;
+}
+
+export function captureActiveEditorSelection(
+    app: Pick<App, 'workspace'>,
+): EditorSelectionSearch | null {
+    const view = app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view || view.getMode?.() !== 'source' || !view.editor) return null;
+    return captureEditorSelection(view.editor);
 }
