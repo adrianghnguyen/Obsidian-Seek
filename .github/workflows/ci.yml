@@ -239,3 +239,82 @@ jobs:
             echo "E2E required but result: ${{ needs.functional-e2e.result }}"
             exit 1
           fi
+
+  release-latest:
+    name: CI / Auto-tag & release latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - typecheck
+      - build
+      - test-index-store
+      - test-search
+      - test-cli-ux
+      - test-platform
+      - test-functional-fixtures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "22.x"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Resolve next stable tag
+        id: version
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { execSync } = require("child_process");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const existingTags = new Set(
+              execSync("git tag --list", { encoding: "utf8" })
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            );
+            // Strip any prerelease suffix so merges to main always promote to stable.
+            const base = String(manifest.version).replace(/-.*$/, "");
+            const parts = base.split(".").map((n) => Number.parseInt(n, 10));
+            if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+              throw new Error(`Invalid semver in manifest.json: ${manifest.version}`);
+            }
+            let [major, minor, patch] = parts;
+            let tag = `${major}.${minor}.${patch}`;
+            while (existingTags.has(tag)) {
+              patch += 1;
+              tag = `${major}.${minor}.${patch}`;
+            }
+            if (manifest.version !== tag) {
+              manifest.version = tag;
+              fs.writeFileSync("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\n`);
+            console.log(`Resolved stable release tag: ${tag}`);
+          '
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            main.js
+            styles.css
+      - name: Tag and publish stable latest release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$RELEASE_TAG"
+          git push origin "$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            --latest \
+            main.js manifest.json styles.css

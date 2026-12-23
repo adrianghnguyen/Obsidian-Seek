@@ -48,12 +48,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF#refs/tags/}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists — skipping."
+            exit 0
+          fi
           # Pre-releases: --prerelease only. GitHub 422s --latest on a
           # prerelease, so Latest stays on the last stable (e.g. 1.16.0).
           # BRAT "track Latest" (docs): highest semver among releases AND
           # prereleases — not GitHub's Latest pointer. See
           # https://tfthacker.com/brat-developers
-          extra_flags=""
+          extra_flags="--latest"
           case "$tag" in
             *-beta.*|*-rc.*|*-alpha.*) extra_flags="--prerelease" ;;
           esac
