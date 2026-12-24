@@ -2285,9 +2285,9 @@ export class SeekSearchModal extends Modal {
     }
 
     /** Loads full note markdown via vault cachedRead for telescope preview paint. */
-    private async readNoteTextForPreview(path: string): Promise<string> {
+    private async readNoteTextForPreview(path: string): Promise<string | null> {
         const file = this.app.vault.getAbstractFileByPath(path);
-        if (!(file instanceof TFile)) return '';
+        if (!(file instanceof TFile)) return null;
         return this.app.vault.cachedRead(file);
     }
 

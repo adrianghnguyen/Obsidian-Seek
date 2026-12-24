@@ -9,6 +9,8 @@ import { CacheManager } from './cache-manager';
 import { IndexCoordinator } from '../index/index-coordinator';
 import { DEFAULT_SETTINGS } from '../types/types';
 import { SeekSearchModal } from '../ui/search-modal';
+import { TelescopePreviewPane } from '../render/telescope-preview';
+import { shouldDeferMassDelete } from './index-files';
 import { pluginIdentity } from '../index/identity';
 import { setSidecarIndexRole } from '../embedding/platform';
 import type { LocalEmbedder } from '../embedding/embedder';
@@ -430,5 +432,54 @@ describe('stale moved/deleted search results', () => {
         expect(captureRecent).not.toHaveBeenCalled();
         expect(scheduleSearch).toHaveBeenCalledWith('missing note', true);
         noticeSpy.mockRestore();
+    });
+
+    it('deleting the last note live succeeds via explicitDeletes while shouldDeferMassDelete keeps boot safety', async () => {
+        expect(shouldDeferMassDelete(1, 0, 1)).toBe(true);
+        const s = await makeScenario();
+        s.vault.write('Notes/Only.md', '# Only\n\nSingle remaining note in the vault long enough to exceed minimum chunk length.', 100);
+        await s.coldStart();
+        expect(await s.store.listFileRecords()).toHaveLength(1);
+
+        s.vault.remove('Notes/Only.md');
+        const res = await s.orch.reindexDelta([], ['Notes/Only.md'], { embed: false, explicitDeletes: true });
+        expect(res.deletedPaths).toBe(1);
+        expect(await s.store.listFileRecords()).toHaveLength(0);
+    });
+
+    it('TelescopePreviewPane shows missing-file copy without caching null, and keeps "No preview" for empty notes', async () => {
+        const makeEl = () => {
+            const children: Array<{ className: string; textContent: string }> = [];
+            return {
+                children,
+                empty() { children.length = 0; },
+                createDiv(opts?: { cls?: string; text?: string }) {
+                    const node = {
+                        className: opts?.cls ?? '',
+                        textContent: opts?.text ?? '',
+                        empty() { children.length = 0; },
+                        createDiv(inner?: { cls?: string; text?: string }) {
+                            const child = { className: inner?.cls ?? '', textContent: inner?.text ?? '' };
+                            children.push(child);
+                            return child;
+                        },
+                    };
+                    return node;
+                },
+            };
+        };
+        const scrollEl = makeEl();
+        let response: string | null = null;
+        const readNote = vi.fn(async () => response);
+        const pane = new TelescopePreviewPane(scrollEl as any, readNote);
+        const paintNow = (pane as any).paintNow.bind(pane);
+
+        await paintNow({ notePath: 'Notes/Vanished.md', anchorLine: null, anchorEndLine: null, terms: [], collapseFrontmatter: false, depth: 'standard' });
+        expect(scrollEl.children[0]).toEqual({ className: 'seek-preview-empty', textContent: 'Note was moved or deleted' });
+        // Missing result (null) must NOT be cached so a recreated note can preview
+        response = '';
+        await paintNow({ notePath: 'Notes/Vanished.md', anchorLine: null, anchorEndLine: null, terms: [], collapseFrontmatter: false, depth: 'standard' });
+        expect(readNote).toHaveBeenCalledTimes(2);
+        expect(scrollEl.children[0]).toEqual({ className: 'seek-preview-empty', textContent: 'No preview' });
     });
 });

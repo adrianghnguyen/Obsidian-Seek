@@ -320,7 +320,7 @@ export class TelescopePreviewPane {
     private token = 0;
     private paintRaf: number | null = null;
     private pending: PreviewPaintOptions | null = null;
-    private readonly readNote: (path: string) => Promise<string>;
+    private readonly readNote: (path: string) => Promise<string | null>;
     /** Session expand/collapse while collapseFrontmatter is ON; kept across note changes until clear(). */
     private frontmatterExpanded = false;
     private lastRender: { text: string; opts: PreviewPaintOptions } | null = null;
@@ -328,7 +328,7 @@ export class TelescopePreviewPane {
     /** Mounts the preview body inside scrollEl and stores the vault read callback. */
     constructor(
         scrollEl: HTMLElement,
-        readNote: (path: string) => Promise<string>,
+        readNote: (path: string) => Promise<string | null>,
     ) {
         this.scrollEl = scrollEl;
         this.bodyEl = scrollEl.createDiv({ cls: 'seek-preview-body' });
@@ -375,12 +375,20 @@ export class TelescopePreviewPane {
         const token = ++this.token;
         let text = this.texts.get(opts.notePath);
         if (text === undefined) {
+            let loaded: string | null;
             try {
-                text = await this.readNote(opts.notePath);
+                loaded = await this.readNote(opts.notePath);
             } catch {
-                text = '';
+                loaded = '';
             }
             if (token !== this.token) return;
+            if (loaded === null) {
+                this.bodyEl.empty();
+                this.bodyEl.createDiv({ cls: 'seek-preview-empty', text: 'Note was moved or deleted' });
+                this.lastRender = null;
+                return;
+            }
+            text = loaded;
             this.remember(opts.notePath, text);
         } else {
             this.remember(opts.notePath, text);

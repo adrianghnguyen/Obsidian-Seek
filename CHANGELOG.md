@@ -4,6 +4,13 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+### Fixed
+
+- **Moved and deleted notes disappear immediately from search results.** Seek now verifies each result still exists in your vault across hybrid, title early-paint, lexical partial, filter-only browse, and exact/regex searches while keeping your full result count filled with live notes.
+- **Faster structural deletes and cleaner background queues.** Deletes and renames arriving during an active update re-arm the short structural timer instead of waiting for the 5-minute/30-minute idle timer, pure deletes skip loading the embedding model, live deletions bypass the boot-time mass-delete safety guard (including deleting the last note live while preserving boot safety), mid-flush re-deletes and failed deletes are preserved, folder/non-note renames are ignored, and new files inside already-excluded folders no longer trigger spurious exclusion syncs.
+- **Stale BM25 cache, cold-model move carry-over, and sidecar sync fixes.** Phase-1 deletions are removed from in-memory caches before embeddings run, moves across folders preserve their vectors even when the embedding model is cold and sync their updated IDs to the sidecar, cache rebuilds after moves/fallbacks/ghost-dirt refit BM25 instead of reloading an older saved blob, deleted aliases are excluded from synonym expansion, and the fallback vault lexical index now invalidates on renames and moves.
+- **Missing-file feedback in the search modal and preview pane.** Opening, adding an alias to, or inserting a link to a note that vanished while the modal was open now shows `Seek: note was moved or deleted` without logging a phantom click or recent search (and refreshes the results), and the preview pane shows `Note was moved or deleted` instead of appearing blank.
+
 ## 1.17.0-beta.2
 
 Beta 1.17.0-beta.2: pre-fills `Seek: Search` from the active Live Preview / Source editor selection when invoked via your bound hotkey or the Command Palette.
