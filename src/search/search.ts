@@ -1763,7 +1763,7 @@ export class SearchOrchestrator {
         };
     }
 
-    private shouldIndex(path: string): boolean {
+    shouldIndex(path: string): boolean {
         return shouldIndex(this.indexFilesCtx(), path);
     }
 
@@ -1973,6 +1973,9 @@ export class SearchOrchestrator {
             onProgress?: (msg: string) => void;
             // Desktop catch-up: cheap-yield between embed batches until this is true.
             isQueryInFlight?: () => boolean;
+            // True when deletedPaths came from explicit vault delete/rename events
+            // (not boot-time enumeration), so bulk user deletes are not blocked.
+            explicitDeletes?: boolean;
         },
     ): Promise<{ deletedPaths: number; deletedChunks: number; embedded: IndexCompleteEntry | null; deferredEmbed: number; sidecarHydrated: number; carriedOver: number; committedPaths: string[] }> {
         // Set inside the mutex by applyDelta; read after to gate the re-warm. A
@@ -2008,11 +2011,12 @@ export class SearchOrchestrator {
                 // instead of re-embedding. Deleted paths lose their chunks in phase 1,
                 // so harvest them FIRST; only worth it when this pass will embed.
                 const carryOver = new Map<string, { q: QuantVec; sign: Uint8Array }>();
-                const wantCarryOver = opts.embed && this.embedder.loaded;
+                const wantCarryOver = deletedPaths.length > 0 && dirtyPaths.length > 0;
                 // Defense-in-depth: refuse a near-total structural drop when the live
                 // vault enumeration looks truncated (same guard as computeDelta).
+                // Explicit live vault delete/rename events bypass this guard.
                 let phase1Deletes = deletedPaths;
-                if (phase1Deletes.length > 0) {
+                if (phase1Deletes.length > 0 && !opts.explicitDeletes) {
                     const storedCount = (await this.store.listFileRecords()).length;
                     const liveCount = this.indexableLiveFiles().length;
                     if (this.shouldDeferMassDelete(storedCount, liveCount, phase1Deletes.length)) {
@@ -2022,7 +2026,7 @@ export class SearchOrchestrator {
                         phase1Deletes = [];
                     }
                 }
-                if (wantCarryOver) await this.harvestCarryOverInto(carryOver, phase1Deletes);
+                if (wantCarryOver && phase1Deletes.length > 0) await this.harvestCarryOverInto(carryOver, phase1Deletes);
 
                 // The change-set the incremental cache path consumes: ids removed
                 // and chunks committed (filled by commitFile via addsSink). Three
@@ -2058,6 +2062,17 @@ export class SearchOrchestrator {
                     const ids = await this.store.deleteFile(path);
                     deletedChunks += ids.length;
                     removedIds.push(...ids);
+                }
+
+                // Immediately drop Phase-1 deletions from warm resident caches BEFORE
+                // releasing currentDelta for Phase-2 embedding so searches never wait
+                // on embeddings to hide deleted or moved-from paths.
+                let phase1RemovedCount = 0;
+                if (removedIds.length > 0 && this.frameCache && this.bm25Cache) {
+                    const phase1RemovedIds = removedIds.splice(0);
+                    phase1RemovedCount = phase1RemovedIds.length;
+                    const p1Applied = await this.applyDelta([], phase1RemovedIds, removedBodies, []);
+                    if (!p1Applied) this.invalidateBm25Cache();
                 }
 
                 // Drop currentDelta for the embed phase. Note embeds can take seconds
@@ -2097,6 +2112,8 @@ export class SearchOrchestrator {
                 // catch-up drain's advance-by-real-progress (see the computation after
                 // the embed block, and drainCatchUp).
                 let committedPaths: string[] = [];
+                const carrySidecarPending: Array<{ id: string; tiers: TierBytes; mtime: number }> = [];
+                const carrySidecarSink = this.coord.sidecarOn() ? carrySidecarPending : undefined;
                 // Model-drift guard: if the loaded model differs from the one
                 // that built the stored index (a legacy english-r2 index not
                 // yet full-reindexed onto ml97), embedding dirty files
@@ -2143,7 +2160,7 @@ export class SearchOrchestrator {
                     // deletion now happens per-file at the point of truth (the
                     // engine's diff, carryOverHydrate, dedupViaSidecar), so a
                     // dirty file's old chunks stay searchable until replaced.
-                    const afterCarry = await this.carryOverHydrate(toEmbed, carryOver);
+                    const afterCarry = await this.carryOverHydrate(toEmbed, carryOver, carrySidecarSink);
                     carriedOver = toEmbed.length - afterCarry.length;
                     // Dedup-before-embed: hydrate the files the sidecar already covers
                     // (a peer device embedded this exact content) rather than
@@ -2192,21 +2209,46 @@ export class SearchOrchestrator {
                         ...afterCarry.filter(f => !remainingSet.has(f.path)).map(f => f.path), // sidecar-hydrated
                         ...(embedded?.committedFilePaths ?? []),                              // actually embedded + committed
                     ];
-                } else if (!opts.embed && indexable.length > 0 && this.coord.sidecarOn()) {
-                    // Consumer / lexical catch-up: copy peer embeddings from sidecar
-                    // without loading the GPU embedder.
+                } else if (!opts.embed && indexable.length > 0 && (carryOver.size > 0 || this.coord.sidecarOn())) {
+                    // Cold-model / consumer catch-up: carry over moved vectors (tokenizer
+                    // only, no model) and/or hydrate peer embeddings from sidecar without
+                    // loading the GPU embedder.
                     const allDirty = indexable
                         .map(p => this.app.vault.getAbstractFileByPath(p))
                         .filter((f): f is TFile => f instanceof TFile);
                     allDirty.sort((a, b) => b.stat.mtime - a.stat.mtime);
                     const toHydrate = opts.maxFiles !== undefined ? allDirty.slice(0, opts.maxFiles) : allDirty;
-                    const remaining = await this.dedupViaSidecar(toHydrate, adds, removedIds, removedBodies, metaPatches);
-                    sidecarHydrated = toHydrate.length - remaining.length;
+                    const afterCarry = carryOver.size > 0
+                        ? await this.carryOverHydrate(toHydrate, carryOver, carrySidecarSink)
+                        : toHydrate;
+                    carriedOver = toHydrate.length - afterCarry.length;
+                    const remaining = this.coord.sidecarOn()
+                        ? await this.dedupViaSidecar(afterCarry, adds, removedIds, removedBodies, metaPatches)
+                        : afterCarry;
+                    sidecarHydrated = afterCarry.length - remaining.length;
                     const remainingSet = new Set(remaining.map(f => f.path));
                     committedPaths = toHydrate.filter(f => !remainingSet.has(f.path)).map(f => f.path);
                     deferredEmbed = remaining.length;
                 } else {
                     deferredEmbed = indexable.length;
+                }
+
+                // Queue carried-over moved chunks for the off-mutex sidecar flush so
+                // peer devices (and eviction recovery) see the new path-salted chunk IDs
+                // even when embedAndCommitFiles did not run.
+                if (carrySidecarPending.length > 0 && this.coord.sidecarOn()) {
+                    if (sidecarJob) {
+                        sidecarJob.pending.push(...carrySidecarPending);
+                    } else {
+                        const prevMetaForSidecar = await this.store.getMeta();
+                        sidecarJob = {
+                            pending: carrySidecarPending,
+                            mode: 'incremental',
+                            bgMean: prevMetaForSidecar.bgMean,
+                            bgStd: prevMetaForSidecar.bgStd,
+                            identity: pluginIdentity(),
+                        };
+                    }
                 }
 
                 // Any store mutation must reach the in-memory caches. Prefer the
@@ -2247,7 +2289,7 @@ export class SearchOrchestrator {
                         ...(skippedBecause ? { skippedBecause } : {}),
                         ...(!skippedBecause && !appliedIncrementally && this.lastDeltaFallbackReason
                             ? { fallbackReason: this.lastDeltaFallbackReason } : {}),
-                        removed: removedIds.length,
+                        removed: phase1RemovedCount + removedIds.length,
                         added: adds.length,
                         metaPatches: metaPatches.length,
                         ...(applyDeltaMs !== undefined ? { applyDeltaMs: parseFloat(applyDeltaMs.toFixed(2)) } : {}),
@@ -2840,6 +2882,7 @@ export class SearchOrchestrator {
     private async carryOverHydrate(
         files: TFile[],
         carryOver: Map<string, { q: QuantVec; sign: Uint8Array }>,
+        sidecarSink?: Array<{ id: string; tiers: TierBytes; mtime: number }>,
     ): Promise<TFile[]> {
         if (carryOver.size === 0 || files.length === 0) return files;
         // The model-loaded embed path already has the tokenizer; the guard just
@@ -2878,6 +2921,16 @@ export class SearchOrchestrator {
                 // (S2) and keeps the file dirty for catch-up.
                 await this.logger.appendError(`carryOver-commit:${f.path}`, e);
                 continue;
+            }
+            if (sidecarSink) {
+                for (let i = 0; i < chunks.length; i++) {
+                    const t = tiers[i]!;
+                    sidecarSink.push({
+                        id: chunks[i].chunk_id,
+                        tiers: { q: t.q.q, s: t.q.s, sign: t.sign },
+                        mtime: f.stat.mtime,
+                    });
+                }
             }
             if (oldRec) {
                 const newIdSet = new Set(chunks.map(c => c.chunk_id));

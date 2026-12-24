@@ -44,6 +44,7 @@ import {
     exclusionDiffIsEmpty,
     type ExclusionDiff,
 } from '../index/folder-coverage';
+import { shouldIndexPath } from '../search/path-filter';
 import type { TaskContext } from './task-context';
 
 export interface SettingsTelemetrySink {
@@ -144,6 +145,7 @@ export class PluginSchedulerManager {
     lastActiveFile: TFile | null = null;
 
     lastExcludedPaths: string[] | null = null;
+    private lastExclusionConfigSig: string | null = null;
     exclusionWatcherArmed = false;
     exclusionChange: ExclusionDiff | null = null;
     exclusionChangeDetectedAt = 0;
@@ -152,6 +154,26 @@ export class PluginSchedulerManager {
 
     constructor(host: PluginSchedulerHost) {
         this.host = host;
+    }
+
+    private shouldTrackPending(path: string): boolean {
+        const orch = this.host.orchestrator as { shouldIndex?: (p: string) => boolean } | null;
+        if (orch && typeof orch.shouldIndex === 'function') {
+            return orch.shouldIndex(path);
+        }
+        if (!this.host.app?.metadataCache) return true;
+        return shouldIndexPath(this.host.app, this.host.settings, path);
+    }
+
+    private exclusionConfigSignature(): string | null {
+        const getConfig = (this.host.app.vault as { getConfig?: (k: string) => unknown })?.getConfig;
+        if (typeof getConfig !== 'function') return null;
+        const filters = getConfig.call(this.host.app.vault, 'userIgnoreFilters') ?? [];
+        return JSON.stringify({
+            honor: this.host.settings.honorIgnoredFolders,
+            custom: this.host.settings.customExcludedFolders ?? [],
+            filters,
+        });
     }
 
     /**
@@ -178,7 +200,9 @@ export class PluginSchedulerManager {
             if (!this.host.vaultIndexEventsReady) return;
             if (f instanceof TFile && isIndexableFile(f, this.host.settings.indexBases)) {
                 this.dirtyQueue.add(f.path);
-                this.host.noteIndexDeltaPending([f.path]);
+                if (this.shouldTrackPending(f.path)) {
+                    this.host.noteIndexDeltaPending([f.path]);
+                }
                 this.scheduleFlush();
             }
         }));
@@ -192,15 +216,24 @@ export class PluginSchedulerManager {
         }));
         registerEvent(this.host.app.vault.on('rename', (f, oldPath) => {
             if (!this.host.vaultIndexEventsReady) return;
+            if (!(f instanceof TFile)) return;
             // Drop the old path (covers plain rename, move, and move-into-ignored
             // = soft-delete) and index the new one. shouldIndex/reindexDelta decide
             // the archive/un-archive outcome by destination.
-            this.deletedQueue.add(oldPath);
-            this.dirtyQueue.delete(oldPath);
-            this.host.noteIndexDeltaRemoved([oldPath]);
-            if (f instanceof TFile && isIndexableFile(f, this.host.settings.indexBases)) {
+            const oldIndexable = oldPath.endsWith('.md')
+                || (this.host.settings.indexBases && oldPath.endsWith('.base'));
+            const newIndexable = isIndexableFile(f, this.host.settings.indexBases);
+            if (!oldIndexable && !newIndexable) return;
+            if (oldIndexable) {
+                this.deletedQueue.add(oldPath);
+                this.dirtyQueue.delete(oldPath);
+                this.host.noteIndexDeltaRemoved([oldPath]);
+            }
+            if (newIndexable) {
                 this.dirtyQueue.add(f.path);
-                this.host.noteIndexDeltaPending([f.path]);
+                if (this.shouldTrackPending(f.path)) {
+                    this.host.noteIndexDeltaPending([f.path]);
+                }
             }
             this.flushStructuralSoon();
         }));
@@ -316,7 +349,8 @@ export class PluginSchedulerManager {
             // is harmless — flushDirty no-ops on an empty queue.
             if (this.flushing && (this.dirtyQueue.size > 0 || this.deletedQueue.size > 0)
                 && this.idleTimer == null && this.structTimer == null) {
-                this.scheduleFlush();
+                if (this.deletedQueue.size > 0) this.flushStructuralSoon();
+                else this.scheduleFlush();
             }
             return;
         }
@@ -324,6 +358,8 @@ export class PluginSchedulerManager {
         this.flushing = true;
         let bulkProgress = false;
         let bulkJobId: number | null = null;
+        let deletedSnapshot: string[] = [];
+        let deletesApplied = false;
         // Span the whole drain: the incremental path was the biggest un-wrapped
         // jank source (issue #5 — all its long tasks logged as 'idle').
         this.host.pushTaskContext('indexing');
@@ -331,6 +367,8 @@ export class PluginSchedulerManager {
         try {
             const dirty = [...this.dirtyQueue];
             const deleted = [...this.deletedQueue];
+            deletedSnapshot = deleted;
+            for (const p of deleted) this.deletedQueue.delete(p);
             // Snapshot each dirty file's mtime so the cleanup below can tell "this
             // exact version was flushed" from "re-edited during the await". A re-edit
             // bumps the mtime and enqueueIfDirty re-adds the path; a blind delete
@@ -358,30 +396,33 @@ export class PluginSchedulerManager {
             // and a desktop is the fleet's heal path.
             const peerAheadDefer = isMobilePlatform() && (this.host.orchestrator?.peerAhead ?? false);
             const deferEmbed = coldMobile || coldDesktopBulk || peerAheadDefer || energySaverCold;
-            if (!deferEmbed) await this.host.ensureModelLoaded();
+            const shouldEmbed = !deferEmbed && dirty.length > 0;
+            if (shouldEmbed) await this.host.ensureModelLoaded();
 
             if (bulk) {
                 // Mini-reindex path. Status-bar percent; skipped when the
                 // embed is deferred (nothing to count). A live query aborts the burst
                 // (shouldContinue); hide the bar so it can reopen on the drain.
-                if (!deferEmbed) {
+                if (shouldEmbed) {
                     bulkJobId = this.host.beginIndexJob('catchup', dirty.length, `Seek: indexing ${dirty.length} changed notes—`);
                     bulkProgress = true;
                 }
                 this.host.noteIndexDeltaFromCompute(dirty);
                 const result = await orchestrator.reindexDelta(dirty, deleted, {
-                    embed: !deferEmbed,
+                    embed: shouldEmbed,
+                    explicitDeletes: true,
                     shouldContinue: () => !this.host.indexingBlocked,
-                    onProgress: deferEmbed ? undefined : (msg) => {
+                    onProgress: !shouldEmbed ? undefined : (msg) => {
                         if (bulkJobId != null) this.host.indexProgress.updateFromProgress(msg, bulkJobId);
                         this.host.notifyIndexActivityChanged();
                     },
                 });
+                deletesApplied = true;
                 this.host.noteIndexDeltaCommitted(result.committedPaths);
                 // Summary counts what actually committed — an embed preempted by a
                 // query reports the partial total honestly; the drain finishes the
                 // rest silently. No toast on throw (flushDirty's catch logs it).
-                if (!deferEmbed && result.embedded) {
+                if (shouldEmbed && result.embedded) {
                     new Notice(`Seek: indexed ${result.embedded.committedFilePaths.length} files — ${result.embedded.chunksIndexed} chunks`, 5000);
                 }
                 // Reconcile whatever the embed left undone (deferred cold, or
@@ -400,9 +441,11 @@ export class PluginSchedulerManager {
                 // query completes (onQueryInFlight(false)) — computeDelta re-finds it.
                 this.host.noteIndexDeltaFromCompute(dirty);
                 const result = await orchestrator.reindexDelta(dirty, deleted, {
-                    embed: !deferEmbed,
+                    embed: shouldEmbed,
+                    explicitDeletes: true,
                     shouldContinue: () => !this.host.indexingBlocked,
                 });
+                deletesApplied = true;
                 this.host.noteIndexDeltaCommitted(result.committedPaths);
                 if ((deferEmbed || this.host.indexingBlocked) && dirty.length > 0) {
                     this.host.catchUpPending = true;
@@ -413,14 +456,17 @@ export class PluginSchedulerManager {
             // Clear exactly what we snapshotted — but only dirty paths NOT re-edited
             // mid-flush (mtime unchanged since the snapshot). A re-enqueued path
             // stays for the next flush instead of being clobbered; new paths queued
-            // during the await were never in `dirty`. Deletes are unconditional.
-            for (const p of deleted) this.deletedQueue.delete(p);
+            // during the await were never in `dirty`. Deleted paths were already
+            // removed from deletedQueue before awaiting so mid-flush re-deletes stay.
             for (const p of dirty) {
                 const f = this.host.app.vault.getAbstractFileByPath(p);
                 const current = f instanceof TFile ? f.stat.mtime : -1;
                 if (current === dirtyMtimes.get(p)) this.dirtyQueue.delete(p);
             }
         } catch (e) {
+            if (!deletesApplied) {
+                for (const p of deletedSnapshot) this.deletedQueue.add(p);
+            }
             this.host.appendErrorIfCurrent('flushDirty', e, workGen);
         } finally {
             if (this.host.isSessionWorkCurrent(workGen)) this.host.popTaskContext('indexing');
@@ -449,11 +495,24 @@ export class PluginSchedulerManager {
         try {
             next = this.host.orchestrator.getExcludedLivePaths();
         } catch { return; }
+        const configSig = this.exclusionConfigSignature();
         const prev = this.lastExcludedPaths;
+        const prevConfigSig = this.lastExclusionConfigSig;
         this.lastExcludedPaths = next;
-        if (prev === null) { this.exclusionWatcherArmed = true; return; }  // seed baseline
+        if (prev === null) {
+            this.lastExclusionConfigSig = configSig;
+            this.exclusionWatcherArmed = true;
+            return;
+        }  // seed baseline
         const diff = diffExcludedPaths(prev, next);
-        if (exclusionDiffIsEmpty(diff)) return;
+        if (exclusionDiffIsEmpty(diff)) {
+            this.lastExclusionConfigSig = configSig;
+            return;
+        }
+        if (!force && configSig !== null && prevConfigSig !== null && configSig === prevConfigSig) {
+            return;
+        }
+        this.lastExclusionConfigSig = configSig;
         this.exclusionChange = diff;
         this.exclusionChangeDetectedAt = Date.now();
         this.exclusionAligning = true;

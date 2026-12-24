@@ -671,6 +671,19 @@ export class SearchQuery {
         return resolveBm25FieldBoosts(this.settings);
     }
 
+    private createLiveNoteChecker(): (notePath: string) => boolean {
+        const getFile = this.app?.vault?.getAbstractFileByPath;
+        if (typeof getFile !== 'function') return () => true;
+        const cache = new Map<string, boolean>();
+        return (notePath: string): boolean => {
+            const cached = cache.get(notePath);
+            if (cached !== undefined) return cached;
+            const live = getFile.call(this.app.vault, notePath) instanceof TFile;
+            cache.set(notePath, live);
+            return live;
+        };
+    }
+
     private async runExactTextSearch(
         query: string,
         cleanedQuery: string,
@@ -727,6 +740,7 @@ export class SearchQuery {
         const halfLife = recencyOverride?.halfLifeDays ?? this.settings.recencyHalfLifeDays;
 
         const scored: ScoredChunk[] = [];
+        const isLive = this.createLiveNoteChecker();
         const BODY_BATCH = 120;
         for (let batchStart = 0; batchStart < orderedChunks.length; batchStart += BODY_BATCH) {
             throwIfAborted();
@@ -735,6 +749,7 @@ export class SearchQuery {
             const batchIdx: number[] = [];
             for (let i = batchStart; i < batchEnd; i++) {
                 if (mask && !mask[i]) continue;
+                if (!isLive(orderedChunks[i]!.note_path)) continue;
                 batchIds.push(orderedIds[i]!);
                 batchIdx.push(i);
             }
@@ -935,6 +950,7 @@ export class SearchQuery {
 
         const liveN = orderedChunks.length - frame.tombstoneCount;
         const caps = poolCaps(liveN);
+        const isLive = this.createLiveNoteChecker();
 
         const matcher = filters ? compileMatcher(filters, filterCtx) : null;
         let mask = buildSelectionMask(orderedChunks, frame.validRows, frame.tombstoneCount, matcher);
@@ -961,6 +977,7 @@ export class SearchQuery {
             const seenPaths = new Set<string>();
             const results: ScoredChunk[] = [];
             for (const c of browseOrder(matchedChunks, this.settings.recencyKey, this.settings.createdProp)) {
+                if (!isLive(c.note_path)) continue;
                 if (seenPaths.has(c.note_path)) continue;
                 seenPaths.add(c.note_path);
                 results.push({
@@ -1010,7 +1027,8 @@ export class SearchQuery {
         void embedPromise.catch(() => {});
 
         const nameStart = performance.now();
-        const nameHits = collectNameHits(orderedChunks, cleanedQuery, mask);
+        const nameHits = collectNameHits(orderedChunks, cleanedQuery, mask)
+            .filter(h => isLive(orderedChunks[h.index].note_path));
         const nameMatchMs = performance.now() - nameStart;
         let nameEarlyPainted = false;
         let namePartialMs = 0;
@@ -1155,7 +1173,8 @@ export class SearchQuery {
                     cleanedQuery, lexPoolSize, lexRankConfig, bm25Bound,
                 );
                 for (const r of lexRanked) r.lexicalOnly = true;
-                const lexResults = dedupByPath(lexRanked, topK, {
+                const liveLexRanked = lexRanked.filter(r => isLive(r.note_path));
+                const lexResults = dedupByPath(liveLexRanked, topK, {
                     chunkTermMasks: lexMasks,
                     totalQueryTerms: bm25TotalTerms,
                 });
@@ -1285,7 +1304,8 @@ export class SearchQuery {
         );
         const fusionMs = performance.now() - fusionStart;
 
-        const results = dedupByPath(rankedPool, topK, {
+        const liveRankedPool = rankedPool.filter(r => isLive(r.note_path));
+        const results = dedupByPath(liveRankedPool, topK, {
             chunkTermMasks: candidateMasks,
             totalQueryTerms: bm25TotalTerms,
         });

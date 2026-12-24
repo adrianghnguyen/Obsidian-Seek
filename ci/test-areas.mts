@@ -121,6 +121,7 @@ export const CI_TEST_AREAS = {
         'src/search/search-pipeline-sequence.test.ts',
         'src/search/search-query.test.ts',
         'src/search/select.test.ts',
+        'src/search/stale-deleted-moved.test.ts',
         'src/search/suggest.test.ts',
         'src/search/synonyms.test.ts',
         'src/search/tag-grammar.test.ts',

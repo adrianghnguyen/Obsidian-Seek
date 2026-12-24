@@ -17,6 +17,7 @@ import type { TFile } from 'obsidian';
 import type { ChunkMeta } from '../types/types';
 import { MultiFieldBM25 } from './bm25';
 import { noteBasename } from '../render/name-match';
+import { cyrb53Hex } from '../index/chunker';
 
 export const VAULT_LEX_BODY_MAX_FILES = 64;
 export const VAULT_LEX_BODY_MAX_BYTES = 512 * 1024;
@@ -41,8 +42,15 @@ const FRONTMATTER_RE = /^---\s*\n[\s\S]*?\n---\s*\n?/;
 
 export function vaultFileSignature(files: Array<{ path: string; stat: { mtime: number } }>): string {
     let max = 0;
-    for (const f of files) if (f.stat.mtime > max) max = f.stat.mtime;
-    return `${files.length}:${max}`;
+    const paths = new Array<string>(files.length);
+    for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        if (f.stat.mtime > max) max = f.stat.mtime;
+        paths[i] = f.path;
+    }
+    paths.sort();
+    const pathHash = cyrb53Hex(paths.join('\n'));
+    return `${files.length}:${max}:${pathHash}`;
 }
 
 export function fileCacheAliases(cache: FileCacheLite | null | undefined): string[] {

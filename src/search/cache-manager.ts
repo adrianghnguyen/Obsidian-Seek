@@ -427,7 +427,11 @@ export class CacheManager {
         }
         if (this.settings.bm25f) this.bm25Cache?.warmBm25f();
         if (this.settings.synonymExpansion && !this.synonymCache) {
-            this.synonymCache = buildSynonymMap(orderedChunks, t => this.bm25Cache!.termDocFraction(t));
+            const validRows = this.frameCache?.validRows;
+            const liveChunks = validRows && validRows.length === orderedChunks.length
+                ? orderedChunks.filter((_, i) => validRows[i])
+                : orderedChunks;
+            this.synonymCache = buildSynonymMap(liveChunks, t => this.bm25Cache!.termDocFraction(t));
         }
         return hit;
     }
@@ -637,7 +641,8 @@ export class CacheManager {
                     lightFrame ? { skipResidentInt8: true, skipWarmJoin: true } : { skipWarmJoin: true },
                 );
                 if (!frame) break;
-                if (!this.bm25CacheValid(frame.orderedChunks)) {
+                const skipPersistedBm25 = trigger === 'delta' || trigger === 'ghost-dirt' || trigger === 'full-reindex';
+                if (!skipPersistedBm25 && !this.bm25CacheValid(frame.orderedChunks)) {
                     await this.tryLoadPersistedBm25(frame.orderedChunks);
                 }
                 if (!this.bm25CacheValid(frame.orderedChunks) && !this.coord.isWriting()) {
