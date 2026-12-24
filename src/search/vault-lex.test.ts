@@ -41,12 +41,14 @@ describe('vault-lex helpers', () => {
             .toEqual(['Intro', 'Next']);
     });
 
-    it('signature is file count + max mtime (not contents)', () => {
+    it('signature includes file count, max mtime, and path hash (changes on rename/move)', () => {
         const a = [tf('a.md', 10), tf('b.md', 50)];
-        const b = [tf('a.md', 10), tf('b.md', 50)];
+        const b = [tf('b.md', 50), tf('a.md', 10)]; // order-independent
         expect(vaultFileSignature(a)).toBe(vaultFileSignature(b));
-        expect(vaultFileSignature(a)).toBe('2:50');
+        expect(vaultFileSignature(a)).toMatch(/^2:50:[0-9a-f]+$/);
         expect(vaultFileSignature([tf('a.md', 10)])).not.toBe(vaultFileSignature(a));
+        // Rename/move with identical file count and mtime MUST change signature
+        expect(vaultFileSignature([tf('a.md', 10), tf('folder/b.md', 50)])).not.toBe(vaultFileSignature(a));
     });
 
     it('meta uses basename and cache aliases without reading the file body', () => {

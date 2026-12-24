@@ -288,6 +288,56 @@ describe('PluginSchedulerManager', () => {
 
             expect(scheduleSpy).toHaveBeenCalled();
         });
+
+        it('re-arms structural flush (not idle flush) if deletes arrive while already flushing', async () => {
+            schedulers.flushing = true;
+            schedulers.deletedQueue.add('deleted-mid-flush.md');
+
+            const structSpy = vi.spyOn(schedulers, 'flushStructuralSoon');
+            const scheduleSpy = vi.spyOn(schedulers, 'scheduleFlush');
+            await schedulers.flushDirty();
+
+            expect(structSpy).toHaveBeenCalled();
+            expect(scheduleSpy).not.toHaveBeenCalled();
+        });
+
+        it('skips ensureModelLoaded on pure deletes and passes explicitDeletes: true', async () => {
+            (host.embedder as { loaded: boolean }).loaded = false;
+            schedulers.deletedQueue.add('gone.md');
+
+            await schedulers.flushDirty();
+
+            expect(host.ensureModelLoaded).not.toHaveBeenCalled();
+            expect(host.orchestrator?.reindexDelta).toHaveBeenCalledWith(
+                [],
+                ['gone.md'],
+                expect.objectContaining({ embed: false, explicitDeletes: true }),
+            );
+            expect(schedulers.deletedQueue.has('gone.md')).toBe(false);
+        });
+
+        it('preserves a mid-flush re-delete of the same path after await', async () => {
+            (host.orchestrator?.reindexDelta as any).mockImplementationOnce(async () => {
+                // Simulate delete firing again for the same path while reindexDelta is awaiting
+                schedulers.deletedQueue.add('flap.md');
+                return { embedded: null, deferredEmbed: 0, committedPaths: [] };
+            });
+            schedulers.deletedQueue.add('flap.md');
+
+            await schedulers.flushDirty();
+
+            expect(schedulers.deletedQueue.has('flap.md')).toBe(true);
+        });
+
+        it('restores snapshotted deleted paths if reindexDelta throws', async () => {
+            (host.orchestrator?.reindexDelta as any).mockRejectedValueOnce(new Error('idb boom'));
+            schedulers.deletedQueue.add('restore-me.md');
+
+            await schedulers.flushDirty();
+
+            expect(schedulers.deletedQueue.has('restore-me.md')).toBe(true);
+            expect(host.appendErrorIfCurrent).toHaveBeenCalledWith('flushDirty', expect.any(Error), 1);
+        });
     });
 
     describe('wireIncrementalIndexing', () => {
@@ -303,6 +353,56 @@ describe('PluginSchedulerManager', () => {
             expect(host.app.vault.on).toHaveBeenCalledWith('delete', expect.any(Function));
             expect(host.app.vault.on).toHaveBeenCalledWith('rename', expect.any(Function));
             expect(registerDomEvent).toHaveBeenCalledWith(window, 'blur', expect.any(Function));
+        });
+
+        it('ignores TFolder and non-indexable extension renames', () => {
+            const handlers = new Map<string, (...args: any[]) => void>();
+            (host.app.vault.on as any).mockImplementation((ev: string, fn: (...args: any[]) => void) => {
+                handlers.set(ev, fn);
+                return {};
+            });
+            schedulers.wireIncrementalIndexing(vi.fn(), vi.fn());
+            const onRename = handlers.get('rename')!;
+
+            // Non-TFile (folder) rename must not pollute deletedQueue or trigger flush
+            onRename({ path: 'NewFolder', children: [] }, 'OldFolder');
+            expect(schedulers.deletedQueue.size).toBe(0);
+            expect(schedulers.dirtyQueue.size).toBe(0);
+            expect(schedulers.structTimer).toBeNull();
+
+            // Non-indexable file rename (.png -> .jpg)
+            const img = new (TFile as any)();
+            img.path = 'assets/photo.jpg';
+            img.extension = 'jpg';
+            onRename(img, 'assets/photo.png');
+            expect(schedulers.deletedQueue.size).toBe(0);
+            expect(schedulers.dirtyQueue.size).toBe(0);
+            expect(schedulers.structTimer).toBeNull();
+        });
+
+        it('does not call noteIndexDeltaPending for excluded-folder creates or moves', () => {
+            const handlers = new Map<string, (...args: any[]) => void>();
+            (host.app.vault.on as any).mockImplementation((ev: string, fn: (...args: any[]) => void) => {
+                handlers.set(ev, fn);
+                return {};
+            });
+            (host.orchestrator as any).shouldIndex = vi.fn((p: string) => !p.startsWith('Archive/'));
+            schedulers.wireIncrementalIndexing(vi.fn(), vi.fn());
+
+            const created = new (TFile as any)();
+            created.path = 'Archive/hidden.md';
+            created.extension = 'md';
+            handlers.get('create')!(created);
+            expect(schedulers.dirtyQueue.has('Archive/hidden.md')).toBe(true);
+            expect(host.noteIndexDeltaPending).not.toHaveBeenCalled();
+
+            const moved = new (TFile as any)();
+            moved.path = 'Archive/moved.md';
+            moved.extension = 'md';
+            handlers.get('rename')!(moved, 'Notes/moved.md');
+            expect(schedulers.deletedQueue.has('Notes/moved.md')).toBe(true);
+            expect(host.noteIndexDeltaRemoved).toHaveBeenCalledWith(['Notes/moved.md']);
+            expect(host.noteIndexDeltaPending).not.toHaveBeenCalled();
         });
     });
 
@@ -379,6 +479,35 @@ describe('PluginSchedulerManager', () => {
             expect(host.catchUpPending).toBe(true);
             expect(host.syncCatchUpJob).toHaveBeenCalled();
             expect(host.logger.append).toHaveBeenCalledWith(expect.objectContaining({ type: 'exclusion-align' }));
+        });
+
+        it('ignores new files inside an already-excluded folder when exclusion config is unchanged', () => {
+            (host.app.vault as any).getConfig = vi.fn((k: string) => (k === 'userIgnoreFilters' ? ['Archive'] : null));
+            host.settings.honorIgnoredFolders = true;
+            host.settings.customExcludedFolders = [];
+            (host.orchestrator?.getExcludedLivePaths as any).mockReturnValue(['Archive/a.md']);
+
+            // Baseline seed
+            schedulers.pollExclusionChanges();
+            expect(schedulers.exclusionWatcherArmed).toBe(true);
+
+            // File created/moved inside already-excluded Archive/ (config unchanged)
+            (host.orchestrator?.getExcludedLivePaths as any).mockReturnValue(['Archive/a.md', 'Archive/b.md']);
+            schedulers.pollExclusionChanges();
+
+            expect(schedulers.lastExcludedPaths).toEqual(['Archive/a.md', 'Archive/b.md']);
+            expect(schedulers.getExclusionChange()).toBeNull();
+            expect(schedulers.exclusionAligning).toBe(false);
+            expect(host.syncCatchUpJob).not.toHaveBeenCalled();
+
+            // Now change userIgnoreFilters — MUST trigger exclusion-align
+            (host.app.vault as any).getConfig = vi.fn((k: string) => (k === 'userIgnoreFilters' ? ['Archive', 'Drafts'] : null));
+            (host.orchestrator?.getExcludedLivePaths as any).mockReturnValue(['Archive/a.md', 'Archive/b.md', 'Drafts/d.md']);
+            schedulers.pollExclusionChanges();
+
+            expect(schedulers.exclusionAligning).toBe(true);
+            expect(schedulers.getExclusionChange()?.diff.newlyExcludedPaths).toContain('Drafts/d.md');
+            expect(host.syncCatchUpJob).toHaveBeenCalled();
         });
     });
 

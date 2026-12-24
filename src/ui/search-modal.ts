@@ -2310,7 +2310,11 @@ export class SeekSearchModal extends Modal {
             return;
         }
         const file = this.app.vault.getAbstractFileByPath(r.note_path);
-        if (!(file instanceof TFile) || !isInsertableMarkdownFile(file)) {
+        if (!(file instanceof TFile)) {
+            new Notice('Seek: note was moved or deleted', 3000);
+            return;
+        }
+        if (!isInsertableMarkdownFile(file)) {
             new Notice('Seek: cannot add alias to this result');
             return;
         }
@@ -2373,7 +2377,11 @@ export class SeekSearchModal extends Modal {
         if (!r) return;
 
         const file = this.app.vault.getAbstractFileByPath(r.note_path);
-        if (!(file instanceof TFile) || !isInsertableMarkdownFile(file)) {
+        if (!(file instanceof TFile)) {
+            new Notice('Seek: note was moved or deleted', 3000);
+            return;
+        }
+        if (!isInsertableMarkdownFile(file)) {
             new Notice('Seek: cannot insert a link to this result');
             return;
         }
@@ -2412,6 +2420,16 @@ export class SeekSearchModal extends Modal {
     }
 
     private async openAdmitted(r: ScoredChunk, rank: number, target: OpenTarget, keepOpen: boolean): Promise<void> {
+        const file = this.app.vault.getAbstractFileByPath(r.note_path);
+        if (!(file instanceof TFile)) {
+            this.openGate.release();
+            new Notice('Seek: note was moved or deleted', 3000);
+            if (!this.closed && this.lastQuery.trim()) {
+                this.scheduleSearch(this.lastQuery, true);
+            }
+            return;
+        }
+
         // Emit click event BEFORE opening the file — the file-open switches
         // workspace state and might cancel pending work. We don't await the
         // logger write so click latency stays imperceptible.
@@ -2420,9 +2438,6 @@ export class SeekSearchModal extends Modal {
         const titleNav = shouldUseTitleNav(r, this.settings.navTitleBoost, cleanedQuery, idfOf);
         this.emitClick(r, rank, titleNav);
         this.captureRecent();
-
-        const file = this.app.vault.getAbstractFileByPath(r.note_path);
-        if (!(file instanceof TFile)) { this.openGate.release(); return; }
 
         // A .base is a saved query/view, not editable text. Skip the markdown
         // highlight + scroll path (buildMatchHighlight/scrollLeafToChunk assume a
