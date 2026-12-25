@@ -504,10 +504,19 @@ export class CacheManager {
                 const rec = JSON.parse(await gunzipToString(bytes)) as { json?: unknown; stamp?: unknown };
                 if (typeof rec.json !== 'string') continue;
                 if (!bm25StampMatches(rec.stamp, live)) continue;
-                this.bm25Cache = new MultiFieldBM25().fromJSON(rec.json, orderedChunks, {
+                const bm = new MultiFieldBM25().fromJSON(rec.json, orderedChunks, {
                     searchableProperties: this.settings.searchableProperties,
                     headingsField: this.settings.headingsField || this.settings.boostedBm25,
                 });
+                const missing = orderedChunks.filter(c => !bm.hasDoc(c.chunk_id));
+                if (missing.length > 200) continue;
+                if (missing.length > 0) {
+                    const bodies = await this.store.getBodiesMap(missing.map(c => c.chunk_id));
+                    for (const c of missing) {
+                        bm.addMissingDoc(c, bodies.get(c.chunk_id) ?? '');
+                    }
+                }
+                this.bm25Cache = bm;
                 this.stampBm25Cache(orderedChunks.length);
                 void this.persistBm25(orderedChunks);
                 return;

@@ -11,6 +11,11 @@ import { DEFAULT_SETTINGS } from '../types/types';
 import { SeekSearchModal } from '../ui/search-modal';
 import { TelescopePreviewPane } from '../render/telescope-preview';
 import { shouldDeferMassDelete } from './index-files';
+import { MultiFieldBM25, ANALYZER_VERSION } from './bm25';
+import { buildBm25Stamp } from './bm25-persist';
+import { gzipString } from '../sidecar/gzip';
+import { bm25PathFor, SIDECAR_FORMAT } from '../sidecar/sidecar';
+import { writeDeviceMeta, expectationFor } from '../sidecar/sidecar-meta';
 import { pluginIdentity } from '../index/identity';
 import { setSidecarIndexRole } from '../embedding/platform';
 import type { LocalEmbedder } from '../embedding/embedder';
@@ -481,5 +486,191 @@ describe('stale moved/deleted search results', () => {
         await paintNow({ notePath: 'Notes/Vanished.md', anchorLine: null, anchorEndLine: null, terms: [], collapseFrontmatter: false, depth: 'standard' });
         expect(readNote).toHaveBeenCalledTimes(2);
         expect(scrollEl.children[0]).toEqual({ className: 'seek-preview-empty', textContent: 'No preview' });
+    });
+
+    it('cold-model basename rename preserves body vector immediately and stays dirty for title-accurate embed', async () => {
+        const s = await makeScenario();
+        const body = 'Barometric pressure calibration and anemometer mounting guidelines for coastal weather stations.';
+        s.vault.write('Notes/OldTitle.md', body, 100);
+        await s.coldStart();
+        await s.settleWarm();
+
+        // Rename basename while model is cold (embedInput title changes, body unchanged)
+        s.vault.remove('Notes/OldTitle.md');
+        s.vault.write('Notes/NewCoastalTitle.md', body, 200);
+        const embedSpy = vi.spyOn(s.embedder, 'embedBatch');
+        (s.embedder as { loaded: boolean }).loaded = false;
+
+        const res = await s.orch.reindexDelta(['Notes/NewCoastalTitle.md'], ['Notes/OldTitle.md'], {
+            embed: false,
+            explicitDeletes: true,
+        });
+        expect(embedSpy).not.toHaveBeenCalled();
+        expect(res.carriedOver).toBe(1);
+        expect(res.committedPaths).toEqual([]); // body-fallback stays uncommitted so catch-up refreshes title vector
+
+        // Provisional record has mtimeMs: 0 and no contentHash -> computeDelta flags it dirty
+        const rec = await s.store.getFileRecord('Notes/NewCoastalTitle.md');
+        expect(rec).toBeDefined();
+        expect(rec!.mtimeMs).toBe(0);
+        expect(rec!.contentHash).toBeUndefined();
+        const delta = await s.orch.computeDelta();
+        expect(delta.dirty).toContain('Notes/NewCoastalTitle.md');
+
+        // Wait for warmCaches('delta') and confirm searchable by new title & body
+        await s.settleWarm();
+        const orchAny = s.orch as any;
+        const frame = orchAny.cacheManager.frameCache;
+        const bm25 = orchAny.cacheManager.bm25Cache;
+        const newRow = frame.orderedChunks.findIndex((c: { note_path: string }) => c.note_path === 'Notes/NewCoastalTitle.md');
+        expect(newRow).toBeGreaterThanOrEqual(0);
+        expect(bm25.getScores('NewCoastalTitle')[newRow]).toBeGreaterThan(0);
+        expect(bm25.getScores('anemometer calibration')[newRow]).toBeGreaterThan(0);
+    });
+
+    it('confirmed offline bulk delete applies after stable MASS_DELETE_CONFIRM_MS window, never on wipeout', async () => {
+        const s = await makeScenario();
+        const body = 'Routine vault note body long enough to satisfy the minimum chunk size for indexing.';
+        for (let i = 0; i < 120; i++) {
+            s.vault.write(`Notes/doc${i}.md`, `# Doc ${i}\n\n${body}`, 100);
+        }
+        await s.coldStart();
+        await s.settleWarm();
+
+        // Delete 55 of 120 notes offline (partial gap: 65 live >= 50, deleted=55 >= 50)
+        const removed: string[] = [];
+        for (let i = 0; i < 55; i++) {
+            const p = `Notes/doc${i}.md`;
+            s.vault.remove(p);
+            removed.push(p);
+        }
+
+        const nowSpy = vi.spyOn(Date, 'now');
+        try {
+            nowSpy.mockReturnValue(1_000_000);
+            const first = await s.orch.computeDelta();
+            expect(first.deleted).toEqual([]); // deferred on first sighting
+
+            // Still inside confirmation window -> still deferred
+            nowSpy.mockReturnValue(1_000_000 + SearchOrchestrator.MASS_DELETE_CONFIRM_MS - 1);
+            const mid = await s.orch.computeDelta();
+            expect(mid.deleted).toEqual([]);
+
+            // Past confirmation window with identical stable missing set -> confirmed!
+            nowSpy.mockReturnValue(1_000_000 + SearchOrchestrator.MASS_DELETE_CONFIRM_MS + 1);
+            const second = await s.orch.computeDelta();
+            expect(second.deleted).toHaveLength(55);
+
+            // reindexDelta honors the confirmed signature even without explicitDeletes
+            const applied = await s.orch.reindexDelta([], second.deleted, { embed: false });
+            expect(applied.deletedPaths).toBe(55);
+            expect(await s.store.listFileRecords()).toHaveLength(65);
+
+            // Catastrophic wipeout (>=90% gone) must NEVER auto-confirm
+            for (let i = 55; i < 118; i++) s.vault.remove(`Notes/doc${i}.md`);
+            nowSpy.mockReturnValue(2_000_000);
+            expect((await s.orch.computeDelta()).deleted).toEqual([]);
+            nowSpy.mockReturnValue(2_000_000 + SearchOrchestrator.MASS_DELETE_CONFIRM_MS * 10);
+            expect((await s.orch.computeDelta()).deleted).toEqual([]);
+        } finally {
+            nowSpy.mockRestore();
+        }
+    }, 25_000);
+
+    it('tryLoadCrossDeviceBm25 patches missing moved chunks into peer blob and rejects blobs missing >200 chunks', async () => {
+        const adapter = new MemoryAdapter();
+        const vault = new FakeVault();
+        const store = new IndexStore();
+        await store.open(`scn-xbm-${Math.random().toString(36).slice(2)}`, 'seek-test');
+        const settings = structuredClone(DEFAULT_SETTINGS);
+        const indexDir = '.seek-index';
+        const peerDev = 'peer-dev-1';
+        const expectMeta = expectationFor();
+        await writeDeviceMeta(adapter as never, indexDir, {
+            ...expectMeta,
+            format: SIDECAR_FORMAT,
+            deviceId: peerDev,
+            lastFullReindex: '2026-12-01T00:00:00Z',
+        });
+
+        const baseMeta = {
+            embeddingDim: 384,
+            lastIndexedAt: '2026-12-01T00:00:00Z',
+            schemaVersion: 1,
+            modelId: expectMeta.modelId,
+            chunkerVersion: expectMeta.chunkerVersion,
+            analyzerVersion: ANALYZER_VERSION,
+            revision: expectMeta.revision,
+            promptVersion: expectMeta.promptVersion,
+        };
+        await store.setMeta(baseMeta);
+
+        const oldChunk = {
+            chunk_id: 'old-1', note_path: 'Notes/Base.md', title: 'Base', heading_path: [],
+            start_line: 1, end_line: 2,
+            metadata: { tags: [], aliases: [], created: null, modified: null, properties: {} },
+        };
+        const movedChunk = {
+            chunk_id: 'moved-1', note_path: 'Lab/Telemetry.md', title: 'Telemetry', heading_path: [],
+            start_line: 1, end_line: 2,
+            metadata: { tags: [], aliases: [], created: null, modified: null, properties: {} },
+        };
+
+        // Peer blob contains ONLY old-1 (missing moved-1)
+        const peerBm = new MultiFieldBM25();
+        await peerBm.fitAsync([oldChunk], new Map([['old-1', 'baseline reference notes']]), {
+            searchableProperties: settings.searchableProperties,
+            headingsField: settings.headingsField || settings.boostedBm25,
+        }, async () => {});
+        const payload = JSON.stringify({
+            json: peerBm.toJSON(),
+            stamp: buildBm25Stamp(baseMeta, 1, settings),
+        });
+        const gz = await gzipString(payload);
+        await adapter.writeBinary(bm25PathFor(indexDir, peerDev), gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) as ArrayBuffer);
+
+        const bodyStore = {
+            getMeta: () => store.getMeta(),
+            getBm25: () => store.getBm25(),
+            putBm25: (json: string, stamp: unknown) => store.putBm25(json, stamp),
+            getBodiesMap: async (ids: string[]) => {
+                const m = new Map<string, string>();
+                for (const id of ids) {
+                    if (id === 'moved-1') m.set(id, 'unique magnetosphere telemetry calibration');
+                    if (id === 'old-1') m.set(id, 'baseline reference notes');
+                }
+                return m;
+            },
+        } as any;
+
+        const coord = new IndexCoordinator(indexDir, settings);
+        coord.bumpGeneration();
+        const cm = new CacheManager({
+            app: { vault: Object.assign(vault, { adapter }), metadataCache: {} } as any,
+            store: bodyStore,
+            coord,
+            embedder: fakeEmbedder(),
+            settings,
+            logger: { deviceId: 'local-dev', append: async () => {}, appendError: async () => {} } as any,
+        });
+
+        await cm.tryLoadCrossDeviceBm25([oldChunk, movedChunk]);
+        expect(cm.bm25Cache).not.toBeNull();
+        const scores = cm.bm25Cache!.getScores('magnetosphere telemetry');
+        expect(scores[1]).toBeGreaterThan(0);
+
+        // Allow fire-and-forget persistBm25 to settle before testing rejection case
+        await new Promise(r => setTimeout(r, 20));
+        cm.bm25Cache = null;
+        const hugeOrdered = [oldChunk];
+        for (let i = 0; i < 205; i++) {
+            hugeOrdered.push({
+                ...movedChunk,
+                chunk_id: `extra-${i}`,
+                note_path: `Lab/Extra${i}.md`,
+            });
+        }
+        await cm.tryLoadCrossDeviceBm25(hugeOrdered);
+        expect(cm.bm25Cache).toBeNull();
     });
 });
