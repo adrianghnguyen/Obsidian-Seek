@@ -4,6 +4,8 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## [Unreleased]
 
+## 1.17.1
+
 ### Fixed
 
 - **Moved and deleted notes disappear immediately from search results.** Seek now verifies each result still exists in your vault across hybrid, title early-paint, lexical partial, filter-only browse, and exact/regex searches while keeping your full result count filled with live notes.
