@@ -207,6 +207,9 @@ export class SearchOrchestrator {
     // cold build — so the longtask observer can attribute their jank.
     private taskCtx: TaskContextTracker | null;
     private chunker = new MarkdownChunker();
+    static readonly MASS_DELETE_CONFIRM_MS = 30_000;
+    private pendingMassDelete: { sig: string; firstSeenAt: number } | null = null;
+    private confirmedMassDeleteSig: string | null = null;
     // Live settings reference (the plugin mutates the same object on settings
     // change, so the orchestrator always reads current values). See types.ts.
     private settings: SeekSettings;
@@ -1750,6 +1753,10 @@ export class SearchOrchestrator {
         return { entry, sidecarJob, quarantineUnwound };
     }
 
+    private massDeleteSig(deleted: readonly string[], liveCount: number): string {
+        return `${liveCount}:${deleted.length}:${cyrb53Hex([...deleted].sort().join('\n'))}`;
+    }
+
     private indexFilesCtx(): IndexFilesContext {
         return {
             app: this.app,
@@ -1760,6 +1767,20 @@ export class SearchOrchestrator {
             quarantineUnreadable: (p) => this.quarantineUnreadable(p),
             isCommitBackedOff: (f) => this.isCommitBackedOff(f),
             indexableLiveFiles: () => this.indexableLiveFiles(),
+            confirmMassDelete: (deleted, _storedSize, liveCount) => {
+                const sig = this.massDeleteSig(deleted, liveCount);
+                const now = Date.now();
+                if (this.pendingMassDelete?.sig === sig && now - this.pendingMassDelete.firstSeenAt >= SearchOrchestrator.MASS_DELETE_CONFIRM_MS) {
+                    this.pendingMassDelete = null;
+                    this.confirmedMassDeleteSig = sig;
+                    return true;
+                }
+                if (this.pendingMassDelete?.sig !== sig) {
+                    this.pendingMassDelete = { sig, firstSeenAt: now };
+                }
+                return false;
+            },
+            clearPendingMassDelete: () => { this.pendingMassDelete = null; },
         };
     }
 
@@ -2011,22 +2032,31 @@ export class SearchOrchestrator {
                 // instead of re-embedding. Deleted paths lose their chunks in phase 1,
                 // so harvest them FIRST; only worth it when this pass will embed.
                 const carryOver = new Map<string, { q: QuantVec; sign: Uint8Array }>();
+                const carryOverByBody = new Map<string, { q: QuantVec; sign: Uint8Array }>();
                 const wantCarryOver = deletedPaths.length > 0 && dirtyPaths.length > 0;
                 // Defense-in-depth: refuse a near-total structural drop when the live
                 // vault enumeration looks truncated (same guard as computeDelta).
-                // Explicit live vault delete/rename events bypass this guard.
+                // Explicit live vault delete/rename events (or a confirmed offline
+                // partial-gap bulk delete) bypass this guard.
                 let phase1Deletes = deletedPaths;
                 if (phase1Deletes.length > 0 && !opts.explicitDeletes) {
                     const storedCount = (await this.store.listFileRecords()).length;
                     const liveCount = this.indexableLiveFiles().length;
                     if (this.shouldDeferMassDelete(storedCount, liveCount, phase1Deletes.length)) {
-                        console.warn('[seek] reindexDelta: refusing suspicious mass-delete', {
-                            deleted: phase1Deletes.length, stored: storedCount, live: liveCount,
-                        });
-                        phase1Deletes = [];
+                        const sig = this.massDeleteSig(phase1Deletes, liveCount);
+                        if (this.confirmedMassDeleteSig !== null && this.confirmedMassDeleteSig === sig) {
+                            this.confirmedMassDeleteSig = null;
+                        } else {
+                            console.warn('[seek] reindexDelta: refusing suspicious mass-delete', {
+                                deleted: phase1Deletes.length, stored: storedCount, live: liveCount,
+                            });
+                            phase1Deletes = [];
+                        }
                     }
                 }
-                if (wantCarryOver && phase1Deletes.length > 0) await this.harvestCarryOverInto(carryOver, phase1Deletes);
+                if (wantCarryOver && phase1Deletes.length > 0) {
+                    await this.harvestCarryOverInto(carryOver, phase1Deletes, carryOverByBody);
+                }
 
                 // The change-set the incremental cache path consumes: ids removed
                 // and chunks committed (filled by commitFile via addsSink). Three
@@ -2170,26 +2200,32 @@ export class SearchOrchestrator {
                     sidecarHydrated = afterCarry.length - remaining.length;
                     remaining.sort((a, b) => b.stat.mtime - a.stat.mtime);
                     if (remaining.length > 0) {
-                        const overallStart = performance.now();
-                        const memBefore = await snapshotMemory();
-                        // maxFiles is already enforced by the slice above; the engine
-                        // only needs the wall-clock + hidden aborts (for one huge note
-                        // or a mid-burst background).
-                        const engineOut = await this.embedAndCommitFiles(remaining, 'incremental', opts.onProgress, overallStart, memBefore,
-                            // Pass the PASS-START emptiness (captured above, before carry-over
-                            // + sidecar hydration committed any chunk) so the engine's identity
-                            // stamp + background recompute use the same cold-build signal as the
-                            // meta stamp below — not a count() taken after hydration. The three
-                            // diff sinks enable the per-file chunk-diff (issue #5) and surface
-                            // its removals / meta patches into this delta's change-set.
-                            {
-                                budgetMs: opts.budgetMs, shouldContinue: opts.shouldContinue, addsSink: adds, storeWasEmpty,
-                                removedSink: removedIds, removedBodiesSink: removedBodies, metaPatchSink: metaPatches,
-                                isQueryInFlight: opts.isQueryInFlight,
-                            });
-                        embedded = engineOut.entry;
-                        sidecarJob = engineOut.sidecarJob;
-                        engineUnwound = engineOut.quarantineUnwound;
+                        if (opts.shouldContinue && !opts.shouldContinue() && carryOverByBody.size > 0) {
+                            const bodyFallbackPaths = new Set<string>();
+                            await this.carryOverHydrate(remaining, new Map(), undefined, carryOverByBody, true, bodyFallbackPaths);
+                            carriedOver += bodyFallbackPaths.size;
+                        } else {
+                            const overallStart = performance.now();
+                            const memBefore = await snapshotMemory();
+                            // maxFiles is already enforced by the slice above; the engine
+                            // only needs the wall-clock + hidden aborts (for one huge note
+                            // or a mid-burst background).
+                            const engineOut = await this.embedAndCommitFiles(remaining, 'incremental', opts.onProgress, overallStart, memBefore,
+                                // Pass the PASS-START emptiness (captured above, before carry-over
+                                // + sidecar hydration committed any chunk) so the engine's identity
+                                // stamp + background recompute use the same cold-build signal as the
+                                // meta stamp below — not a count() taken after hydration. The three
+                                // diff sinks enable the per-file chunk-diff (issue #5) and surface
+                                // its removals / meta patches into this delta's change-set.
+                                {
+                                    budgetMs: opts.budgetMs, shouldContinue: opts.shouldContinue, addsSink: adds, storeWasEmpty,
+                                    removedSink: removedIds, removedBodiesSink: removedBodies, metaPatchSink: metaPatches,
+                                    isQueryInFlight: opts.isQueryInFlight,
+                                });
+                            embedded = engineOut.entry;
+                            sidecarJob = engineOut.sidecarJob;
+                            engineUnwound = engineOut.quarantineUnwound;
+                        }
                     }
                     // Paths this burst actually committed (now non-dirty), so the catch-up
                     // drain advances by REAL progress instead of by maxFiles: carry-over
@@ -2209,10 +2245,12 @@ export class SearchOrchestrator {
                         ...afterCarry.filter(f => !remainingSet.has(f.path)).map(f => f.path), // sidecar-hydrated
                         ...(embedded?.committedFilePaths ?? []),                              // actually embedded + committed
                     ];
-                } else if (!opts.embed && indexable.length > 0 && (carryOver.size > 0 || this.coord.sidecarOn())) {
+                } else if (!opts.embed && indexable.length > 0 && (carryOver.size > 0 || carryOverByBody.size > 0 || this.coord.sidecarOn())) {
                     // Cold-model / consumer catch-up: carry over moved vectors (tokenizer
                     // only, no model) and/or hydrate peer embeddings from sidecar without
-                    // loading the GPU embedder.
+                    // loading the GPU embedder. For basename renames (title changed), fall
+                    // back to body-hash carry-over so the note stays searchable immediately
+                    // while remaining dirty (mtimeMs: 0) for a later title-accurate embed.
                     const allDirty = indexable
                         .map(p => this.app.vault.getAbstractFileByPath(p))
                         .filter((f): f is TFile => f instanceof TFile);
@@ -2226,6 +2264,11 @@ export class SearchOrchestrator {
                         ? await this.dedupViaSidecar(afterCarry, adds, removedIds, removedBodies, metaPatches)
                         : afterCarry;
                     sidecarHydrated = afterCarry.length - remaining.length;
+                    if (remaining.length > 0 && carryOverByBody.size > 0) {
+                        const bodyFallbackPaths = new Set<string>();
+                        await this.carryOverHydrate(remaining, new Map(), undefined, carryOverByBody, true, bodyFallbackPaths);
+                        carriedOver += bodyFallbackPaths.size;
+                    }
                     const remainingSet = new Set(remaining.map(f => f.path));
                     committedPaths = toHydrate.filter(f => !remainingSet.has(f.path)).map(f => f.path);
                     deferredEmbed = remaining.length;
@@ -2845,6 +2888,7 @@ export class SearchOrchestrator {
     private async harvestCarryOverInto(
         map: Map<string, { q: QuantVec; sign: Uint8Array }>,
         paths: string[],
+        byBody?: Map<string, { q: QuantVec; sign: Uint8Array }>,
     ): Promise<void> {
         const seen = new Set<string>();
         for (const path of paths) {
@@ -2855,7 +2899,10 @@ export class SearchOrchestrator {
                 if (!rec || rec.chunk_ids.length === 0) continue;
                 const tiers = await this.store.getTiersByIds(rec.chunk_ids);
                 for (const t of tiers) {
-                    if (t) map.set(embedInput(t.chunk), { q: t.q, sign: t.sign });
+                    if (!t) continue;
+                    const entry = { q: t.q, sign: t.sign };
+                    map.set(embedInput(t.chunk), entry);
+                    if (byBody) byBody.set(cyrb53Hex(t.chunk.content), entry);
                 }
             } catch (e) {
                 // Carry-over is a pure optimization (reuse the identical vector on a
@@ -2883,8 +2930,12 @@ export class SearchOrchestrator {
         files: TFile[],
         carryOver: Map<string, { q: QuantVec; sign: Uint8Array }>,
         sidecarSink?: Array<{ id: string; tiers: TierBytes; mtime: number }>,
+        byBody?: Map<string, { q: QuantVec; sign: Uint8Array }>,
+        allowBodyFallback = false,
+        bodyFallbackPaths?: Set<string>,
     ): Promise<TFile[]> {
-        if (carryOver.size === 0 || files.length === 0) return files;
+        const canBody = allowBodyFallback && !!byBody && byBody.size > 0;
+        if ((carryOver.size === 0 && !canBody) || files.length === 0) return files;
         // The model-loaded embed path already has the tokenizer; the guard just
         // makes the chunk_id-reproduction dependency explicit (as in dedupViaSidecar).
         await this.embedder.ensureTokenizer();
@@ -2901,8 +2952,14 @@ export class SearchOrchestrator {
                 continue;
             }
             if (chunks.length === 0) continue;
-            const tiers = chunks.map(c => carryOver.get(embedInput(c)));
-            if (tiers.some(t => t === undefined)) continue;   // not fully covered → embed normally
+            let tiers = chunks.map(c => carryOver.get(embedInput(c)));
+            let usedBodyFallback = false;
+            if (tiers.some(t => t === undefined)) {
+                if (!canBody) continue;   // not fully covered → embed normally
+                tiers = chunks.map(c => byBody!.get(cyrb53Hex(c.content)));
+                if (tiers.some(t => t === undefined)) continue;
+                usedBodyFallback = true;
+            }
             // The delta no longer pre-deletes a dirty file's rows (chunk-diff,
             // issue #5), so the old record — read BEFORE the overwrite below —
             // tells us which rows the hydrated chunk set no longer references.
@@ -2911,9 +2968,16 @@ export class SearchOrchestrator {
             // delta always takes the full-rebuild path (carriedOver > 0).
             const oldRec = await this.store.getFileRecord(f.path).catch(() => null);
             // One atomic tx for chunks + record (S1), same as commitFile.
+            // Body-fallback records stay dirty (mtimeMs: 0, no contentHash) so the
+            // next warm/unblocked embed refreshes their title-weighted vector.
             try {
-                await this.store.putBatchQuantized(chunks, tiers.map(t => ({ q: t!.q, bin: t!.sign })),
-                    { note_path: f.path, mtimeMs: f.stat.mtime, chunk_ids: chunks.map(c => c.chunk_id), contentHash: cyrb53Hex(content) });
+                await this.store.putBatchQuantized(
+                    chunks,
+                    tiers.map(t => ({ q: t!.q, bin: t!.sign })),
+                    usedBodyFallback
+                        ? { note_path: f.path, mtimeMs: 0, chunk_ids: chunks.map(c => c.chunk_id) }
+                        : { note_path: f.path, mtimeMs: f.stat.mtime, chunk_ids: chunks.map(c => c.chunk_id), contentHash: cyrb53Hex(content) },
+                );
             } catch (e) {
                 // A commit failure (quota, closing store) must not abort the whole
                 // delta burst. Leave the file OUT of `done`: it falls through to
@@ -2922,7 +2986,7 @@ export class SearchOrchestrator {
                 await this.logger.appendError(`carryOver-commit:${f.path}`, e);
                 continue;
             }
-            if (sidecarSink) {
+            if (!usedBodyFallback && sidecarSink) {
                 for (let i = 0; i < chunks.length; i++) {
                     const t = tiers[i]!;
                     sidecarSink.push({
@@ -2940,7 +3004,11 @@ export class SearchOrchestrator {
                         .catch(e => this.logger.appendError(`carryOver-stale-cleanup:${f.path}`, e));
                 }
             }
-            done.add(f.path);
+            if (usedBodyFallback) {
+                bodyFallbackPaths?.add(f.path);
+            } else {
+                done.add(f.path);
+            }
         }
         return files.filter(f => !done.has(f.path));
     }

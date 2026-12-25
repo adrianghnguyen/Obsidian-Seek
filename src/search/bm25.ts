@@ -1364,6 +1364,22 @@ export class MultiFieldBM25 {
     get liveCount(): number { return this.idToIdx.size; }
     rowOf(id: string): number | undefined { return this.idToIdx.get(id); }
 
+    /** True when the underlying MiniSearch index contains postings for `id`. */
+    hasDoc(id: string): boolean {
+        return this.mini?.has(id) ?? false;
+    }
+
+    /**
+     * Patches a missing chunk into a loaded MiniSearch index WITHOUT mutating
+     * `idToIdx` or `chunkCount` (which `fromJSON` already built from `orderedChunks`).
+     */
+    addMissingDoc(chunk: ChunkMeta, body: string): void {
+        if (!this.mini || this.mini.has(chunk.chunk_id)) return;
+        this.mini.add(this.buildDoc(chunk, body));
+        this.clearBounds();
+        this.bf = null;
+    }
+
     // Pending tombstone count (MiniSearch _dirtCount), via the same defensive
     // internals-reach as getQueryBound. 0 after a successful vacuum() — the
     // post-vacuum bound-exactness test asserts this. Returns 0 if internals are

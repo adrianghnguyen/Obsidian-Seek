@@ -22,6 +22,10 @@ export interface IndexFilesContext {
     // Seam for the live indexable-file set so computeDelta routes through the
     // orchestrator's overridable method (thin test harnesses stub it).
     indexableLiveFiles: () => TFile[];
+    // Two-pass confirmation for partial-gap offline bulk deletes (e.g. a folder
+    // deleted while Obsidian was closed). Catastrophic wipeouts are never passed.
+    confirmMassDelete?: (deleted: readonly string[], storedSize: number, liveCount: number) => boolean;
+    clearPendingMassDelete?: () => void;
 }
 
     // The single index-membership predicate, shared by full reindex (the scan
@@ -159,11 +163,20 @@ export interface IndexFilesContext {
             if (!livePaths.has(path)) deleted.push(path);
         }
         if (shouldDeferMassDelete(stored.size, live.length, deleted.length)) {
+            const catastrophic = live.length === 0
+                || (stored.size >= 50 && deleted.length >= stored.size * 0.9 && live.length < stored.size * 0.5);
+            if (!catastrophic && ctx.confirmMassDelete?.(deleted, stored.size, live.length)) {
+                console.warn('[seek] computeDelta: applying confirmed offline bulk delete', {
+                    stored: stored.size, live: live.length, deleted: deleted.length,
+                });
+                return { dirty, deleted };
+            }
             console.warn('[seek] computeDelta: deferring suspicious mass-delete sweep', {
                 stored: stored.size, live: live.length, deleted: deleted.length,
                 markdown: ctx.app.vault.getMarkdownFiles().length,
             });
             return { dirty, deleted: [] };
         }
+        ctx.clearPendingMassDelete?.();
         return { dirty, deleted };
     }
